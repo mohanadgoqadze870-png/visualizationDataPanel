@@ -90,9 +90,20 @@
     </div>
     <button type="button" id="autoClose" class="ghost-btn" aria-label="关闭">关闭</button>
   </div>
+  <div class="auto-watch-box" aria-label="日报自选股管理">
+    <div class="auto-watch-head">
+      <strong>日报自选股（持久化保存，生成日报与定时任务共用）</strong>
+      <span id="autoWatchCount" class="tag ok">3 只</span>
+    </div>
+    <div id="autoWatchChips" class="quick-tickers auto-watch-chips"></div>
+    <form id="autoWatchForm" class="auto-watch-form">
+      <input id="autoWatchInput" type="text" maxlength="80" placeholder="添加标的（支持代码/中文名/逗号批量，如 TSM, 博通, META）" autocomplete="off" spellcheck="false">
+      <button type="submit" class="ghost-btn">+ 添加到日报</button>
+    </form>
+  </div>
   <div class="auto-actions">
     <button type="button" id="genReportBtn" class="main">立即生成今日日报</button>
-    <label class="auto-check"><input type="checkbox" id="autoIncludeAi" checked> 附带 Ollama AI 摘要（未配 Key 自动降级）</label>
+    <label class="auto-check"><input type="checkbox" id="autoIncludeAi" checked> 附带 AI 解读摘要（未配 Key 自动降级）</label>
   </div>
   <p id="autoMsg" role="status"></p>
   <div id="autoJobs" class="auto-jobs"></div>

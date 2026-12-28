@@ -1856,8 +1856,85 @@ function syncReportView(){
  $('#reportModeBtn').textContent=showRawReport?'排版阅读':'查看源码';
 }
 
+function renderAutoWatchlist(){
+ const box=$('#autoWatchChips');
+ if(!box)return;
+ box.replaceChildren();
+ $('#autoWatchCount').textContent=watchlist.length+' 只';
+ for(const s of watchlist){
+  const chip=el('span','','watch-chip'+(s===symbol?' active':''));
+  const label=el('button',s);
+  label.type='button';
+  label.title='点击切换当前研究标的为 '+s;
+  label.onclick=()=>{autoDialog.close();switchSymbol(s)};
+  chip.append(label);
+  if(watchlist.length>1){
+   const del=el('button','×','watch-del');
+   del.type='button';
+   del.title='从日报自选股移出 '+s;
+   del.setAttribute('aria-label','移出 '+s);
+   del.onclick=async()=>{
+    await updateWatchlistServer(watchlist.filter(x=>x!==s));
+   };
+   chip.append(del);
+  }
+  box.append(chip);
+ }
+}
+
+async function updateWatchlistServer(nextList){
+ const cleaned=[...new Set(nextList.filter(valid))].slice(0,20);
+ if(!cleaned.length){$('#autoMsg').textContent='至少保留 1 只自选股。';return}
+ try{
+  if(!panelToken){
+   const st=await (await fetch('/status')).json();
+   panelToken=st.token;
+  }
+  const r=await postJson('/watchlist',{symbols:cleaned},panelToken);
+  if(r.error){$('#autoMsg').textContent=r.error;return}
+  watchlist=r.symbols||cleaned;
+  try{localStorage.setItem(WATCH_KEY,JSON.stringify(watchlist))}catch{}
+  renderWatchlist();
+  renderAutoWatchlist();
+  $('#autoMeta').textContent='时区：America/New_York (美东时间) · 已同步至本机 watchlist.json：'+watchlist.join(', ');
+  $('#autoMsg').textContent='自选股已更新为：'+watchlist.join(', ')+'（点击「立即生成今日日报」即按新名单生成）。';
+ }catch{
+  $('#autoMsg').textContent='保存自选股失败，请检查本机服务。';
+ }
+}
+
+$('#autoWatchForm').onsubmit=async e=>{
+ e.preventDefault();
+ const raw=$('#autoWatchInput').value.trim();
+ if(!raw)return;
+ const tokens=raw.split(/[,，\s;；]+/).map(x=>x.trim()).filter(Boolean);
+ const added=[],invalid=[];
+ for(const tok of tokens){
+  const up=tok.toUpperCase();
+  if(valid(up)){added.push(up);continue}
+  const m=localSearch(tok,1);
+  if(m.length&&m[0].score>=75){added.push(m[0].symbol)}
+  else invalid.push(tok);
+ }
+ if(!added.length){
+  $('#autoMsg').textContent='未识别到有效股票代码：'+invalid.join('、')+'（请输入美股代码或常见中英文名）';
+  return;
+ }
+ $('#autoWatchInput').value='';
+ await updateWatchlistServer([...watchlist,...added]);
+ if(invalid.length){
+  $('#autoMsg').textContent+='（未识别项已忽略：'+invalid.join('、')+'）';
+ }
+};
+
 function renderAutomation(snap){
- $('#autoMeta').textContent='时区：'+snap.timezone+' · 当前持久化自选股：'+snap.watchlist.join(', ');
+ if(Array.isArray(snap.watchlist)&&snap.watchlist.length){
+  watchlist=[...new Set(snap.watchlist.filter(valid))];
+  try{localStorage.setItem(WATCH_KEY,JSON.stringify(watchlist))}catch{}
+  renderWatchlist();
+ }
+ renderAutoWatchlist();
+ $('#autoMeta').textContent='时区：'+snap.timezone+' · 当前持久化自选股：'+watchlist.join(', ');
  const jBox=$('#autoJobs');
  jBox.replaceChildren();
  for(const j of snap.jobs){
