@@ -74,7 +74,7 @@ def _collect_symbol(cache, cfg, symbol, sources, warnings):
     market = Market(cfg, cache, symbol)
     item = {"symbol": symbol, "errors": []}
 
-    # 1. Prices
+    # 1. Prices & trend context
     try:
         frame, meta = market.prices()
         _add_source(sources, warnings, meta, f"{symbol} 日线")
@@ -90,10 +90,21 @@ def _collect_symbol(cache, cfg, symbol, sources, warnings):
         if len(adj) >= 2:
             item["price_series"] = adj.rename(symbol)
             item["last_date"] = str(adj.index[-1].date())
+            item["start_date"] = str(adj.index[0].date())
             item["close"] = float(close_col.iloc[-1]) if not close_col.empty else float(adj.iloc[-1])
             item["day_chg"] = float((adj.iloc[-1] / adj.iloc[-2] - 1) * 100)
             item["window_chg"] = float((adj.iloc[-1] / adj.iloc[0] - 1) * 100)
             item["window_days"] = len(adj)
+            peak = float(adj.max())
+            trough = float(adj.min())
+            item["window_high"] = float(close_col.max()) if not close_col.empty else peak
+            item["window_low"] = float(close_col.min()) if not close_col.empty else trough
+            item["from_high"] = float((adj.iloc[-1] / peak - 1) * 100) if peak > 0 else None
+            if len(adj) >= 15:
+                ma5 = float(adj.tail(5).mean())
+                ma15 = float(adj.tail(15).mean())
+                item["ma_state"] = "短均线在上（偏多）" if ma5 > ma15 else "短均线在下（偏弱）"
+                item["ma_spread"] = float((ma5 / ma15 - 1) * 100)
     except Exception as exc:
         item["errors"].append(f"行情缺失：{exc}")
 
@@ -107,6 +118,8 @@ def _collect_symbol(cache, cfg, symbol, sources, warnings):
                 dcf = valuation.dcf(stats["fcf"], 8.0, 10.0, 2.5)
                 item["dcf_value"] = dcf["value"]
                 item["dcf_term_share"] = dcf["residual"] / dcf["value"] * 100
+                if item.get("close"):
+                    item["dcf_gap"] = (dcf["value"] / item["close"] - 1) * 100
             except Unavailable as exc:
                 item["errors"].append(f"DCF 未计算：{exc}")
     except Exception as exc:
@@ -146,7 +159,7 @@ def _collect_symbol(cache, cfg, symbol, sources, warnings):
     except Exception as exc:
         item["errors"].append(f"高管交易缺失：{exc}")
 
-    # 5. 13F holders (optional CUSIP coverage)
+    # 5. 13F holders (dynamic CUSIP supported)
     try:
         h_df, meta = market.holders()
         _add_source(sources, warnings, meta, f"{symbol} 13F 机构持仓")
@@ -156,6 +169,7 @@ def _collect_symbol(cache, cfg, symbol, sources, warnings):
                 "quarter_end": recs[0].get("报告期末", "—"),
                 "count": len(recs),
                 "top_holder": recs[0].get("机构", "—"),
+                "top3": [r.get("机构", "—") for r in recs[:3]],
             }
     except Exception as exc:
         item["holders_note"] = str(exc)
@@ -176,6 +190,67 @@ def _collect_macro(cache, cfg, sources, warnings):
     return series
 
 
+def _build_signals(items, macro_series, port_summary):
+    """Extract high-signal real-world observations for the top Morning Brief radar."""
+    signals = []
+    # Top mover
+    priced = [it for it in items if it.get("day_chg") is not None]
+    if priced:
+        best = max(priced, key=lambda x: x["day_chg"])
+        worst = min(priced, key=lambda x: x["day_chg"])
+        if len(priced) >= 2:
+            signals.append(
+                f"**盘面表现**：最新交易日领涨 `{best['symbol']}`（{_signed(best['day_chg'])}），"
+                f"相对偏弱 `{worst['symbol']}`（{_signed(worst['day_chg'])}）。"
+            )
+        else:
+            signals.append(
+                f"**盘面表现**：`{best['symbol']}` 最新收报 {_money(best['close'])}（{_signed(best['day_chg'])}）。"
+            )
+
+    for it in items:
+        sym = it["symbol"]
+        if it.get("from_high") is not None and it["from_high"] <= -15:
+            signals.append(
+                f"**深度回调关注（{sym}）**：当前收盘较近 {it['window_days']} 交易日高点回撤 {_fmt(it['from_high'], '%', 1)}，"
+                f"5/15 日均线处于「{it.get('ma_state', '—')}」。"
+            )
+        ins = it.get("insiders")
+        if ins and ins["buys"] > 0:
+            signals.append(
+                f"**内部人主动买入（{sym}）**：近期 Form 4 监控到 **{ins['buys']} 笔** 公开买入记录（共 {ins['total']} 笔申报），值得结合原文核查。"
+            )
+        sent = it.get("sentiment")
+        if sent and abs(sent["net"]) >= 15:
+            direction = "偏积极" if sent["net"] > 0 else "偏谨慎"
+            signals.append(
+                f"**舆情倾向明显（{sym}）**：近 {sent['total']} 条英文标题净情绪 {_signed(sent['net'], '%', 1)}（{direction}）。"
+            )
+
+    # Macro CPI watch
+    for s in macro_series:
+        if s["key"] == "CPIAUCSL":
+            last = s["values"][-1]
+            if last > 2.5:
+                signals.append(
+                    f"**宏观通胀约束**：美国最新 CPI 同比 **{last:.2f}%**（{s['dates'][-1]}），高于美联储 2.0% 目标 {_signed(last - 2.0, ' pct')}，对高估值成长股折现率形成约束。"
+                )
+
+    # Portfolio correlation watch
+    if port_summary and len(port_summary["symbols"]) >= 2:
+        syms = port_summary["symbols"]
+        corr = port_summary["corr"]
+        best_pair = max(
+            ((corr[i][j], syms[i], syms[j]) for i in range(len(syms)) for j in range(i + 1, len(syms))),
+            key=lambda x: x[0],
+        )
+        signals.append(
+            f"**组合分散化**：风险平价模拟组合波动率 **{_fmt(port_summary['vol'], '%')}**（等权 {_fmt(port_summary.get('equalVol'), '%')}，"
+            f"分散化系数 {_fmt(port_summary.get('diversificationRatio'), '×')}）；相关性最高对为 `{best_pair[1]}/{best_pair[2]}`（{best_pair[0]:.2f}）。"
+        )
+    return signals
+
+
 def generate_watchlist_report(
     cache,
     cfg,
@@ -185,7 +260,7 @@ def generate_watchlist_report(
     include_ai: bool = True,
     ai_transport=None,
 ) -> ReportResult:
-    """Generate daily Chinese watchlist research report at reports/YYYY-MM-DD_watchlist.md."""
+    """Generate an editorial-grade daily Chinese watchlist research brief."""
     day = (report_date or datetime.now(UTC).date()).isoformat()
     tickers = list(symbols) if symbols else load_watchlist(cfg.root)
     sources: list[dict] = []
@@ -221,142 +296,201 @@ def generate_watchlist_report(
         except Exception as exc:
             warnings.append(f"组合风险未计算：{exc}")
 
-    now_str = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
-    lines = [
-        f"# 美股自选股每日研究报告（{day}）",
-        "",
-        f"> 生成时间：{now_str} · 自选股：{', '.join(tickers)}",
-        "> **合规声明**：本报告由本地研究终端自动汇总，仅供个人研究参考，不构成任何投资建议；回测与历史数据不代表未来收益；13F 机构持仓存在约 45 天披露滞后；缺失字段标为 `—`，绝不编造估算值。",
-        "",
-        "## 一、自选股核心概览",
-        "",
-        "| 股票 | 最新收盘 | 日涨跌 | 区间涨跌 | 市盈率 (PE) | 净利率 | DCF 参考 (8%/10%/2.5%) | 标题净情绪 | Form 4 买/卖 |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
-    ]
+    now_str = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
+    signals = _build_signals(items, macro_series, port_summary)
 
+    # Build main structured body sections
+    header_lines = [
+        f"# 美股自选股投研晨报 · {day}",
+        "",
+        f"> **覆盖标的**：{' · '.join(tickers)}　｜　**生成时间**：{now_str}",
+        "> **合规声明**：本报告由本地研究终端自动汇总，仅供个人研究参考，不构成任何投资建议；历史与回测表现不代表未来收益；13F 机构持仓存在约 45 天披露滞后；缺失字段标为 `—`，绝不编造估算值。",
+        "",
+        "## 一、今日核心速览与异动雷达",
+        "",
+    ]
+    if signals:
+        for sig in signals:
+            header_lines.append(f"- {sig}")
+    else:
+        header_lines.append("- 本次未检测到显著异动，请结合下方逐股数据核查。")
+
+    body_lines = [
+        "",
+        "## 二、自选股核心仪表盘",
+        "",
+        "| 标的 | 最新收盘 | 单日涨跌 | 区间涨跌 | 距高点回撤 | 5/15日均线 | PE / 预期PE | 净利率 | 简化DCF (空间) | 标题净情绪 | Form 4 |",
+        "|---|---:|---:|---:|---:|---|---|---:|---:|---:|---|",
+    ]
     for it in items:
         st = it.get("stats") or {}
         sent = it.get("sentiment")
         ins = it.get("insiders")
+        pe_txt = f"{_fmt(st.get('pe'), '×')} / {_fmt(st.get('forward'), '×')}"
+        dcf_txt = (
+            f"{_money(it['dcf_value'])} ({_signed(it.get('dcf_gap'), '%', 0)})"
+            if it.get("dcf_value")
+            else "—"
+        )
         sent_txt = _signed(sent["net"], "%", 1) if sent else "—"
         ins_txt = f"{ins['buys']}买 / {ins['sells']}卖" if ins else "—"
-        lines.append(
+        ma_short = "多头" if "偏多" in (it.get("ma_state") or "") else ("偏弱" if it.get("ma_state") else "—")
+        body_lines.append(
             f"| **{it['symbol']}** | {_money(it.get('close'))} | {_signed(it.get('day_chg'))} | "
-            f"{_signed(it.get('window_chg'))} | {_fmt(st.get('pe'), '×')} | {_fmt(st.get('margin'), '%')} | "
-            f"{_money(it.get('dcf_value'))} | {sent_txt} | {ins_txt} |"
+            f"{_signed(it.get('window_chg'))} | {_fmt(it.get('from_high'), '%', 1)} | {ma_short} | "
+            f"{pe_txt} | {_fmt(st.get('margin'), '%')} | {dcf_txt} | {sent_txt} | {ins_txt} |"
         )
 
-    lines.extend(["", "## 二、逐股投研拆解", ""])
+    body_lines.extend(["", "## 三、逐股深度拆解", ""])
     for it in items:
         sym = it["symbol"]
         st = it.get("stats") or {}
         sent = it.get("sentiment")
         ins = it.get("insiders")
         hld = it.get("holders")
-        lines.append(f"### {sym}")
-        lines.append(
-            f"- **行情**：最近收盘 {_money(it.get('close'))}（截止 {it.get('last_date', '—')}），"
-            f"单日 {_signed(it.get('day_chg'))}，近 {it.get('window_days', '—')} 交易日累计 {_signed(it.get('window_chg'))}。"
-        )
-        dcf_note = (
-            f"简化 DCF 参考 {_money(it['dcf_value'])}（终值占比 {_fmt(it['dcf_term_share'], '%', 1)}，默认假设 8%/10%/2.5%）"
-            if it.get("dcf_value")
-            else "简化 DCF 未计算（自由现金流缺失或非正）"
-        )
-        lines.append(
-            f"- **估值与财务**：PE {_fmt(st.get('pe'), '×')} · 预期 PE {_fmt(st.get('forward'), '×')} · "
-            f"PS {_fmt(st.get('ps'), '×')} · 净利率 {_fmt(st.get('margin'), '%')} · ROE {_fmt(st.get('roe'), '%')} · {dcf_note}。"
-        )
-        if sent:
-            c = sent["counts"]
-            small_note = "；样本不足 5 条，统计参考性较弱" if sent["total"] < 5 else ""
-            lines.append(
-                f"- **新闻情绪（FinBERT 英文标题）**：样本 {sent['total']} 条，"
-                f"正面 {c['正面']} / 负面 {c['负面']} / 中性 {c['中性']}，净情绪 {_signed(sent['net'], '%', 1)}"
-                f"（仅识别英文标题字面语气，不含正文{small_note}）。"
-            )
-            for title, (lbl, conf) in sent["top_headlines"]:
-                lines.append(f"  - [{lbl} {conf * 100:.0f}%] {title}")
-        else:
-            lines.append("- **新闻情绪**：数据缺失。")
-        if ins:
-            lines.append(
-                f"- **高管异动（Form 4，滞后 ≤2 交易日）**：共 {ins['total']} 条申报（买入 {ins['buys']} 笔 / 卖出 {ins['sells']} 笔，已排除拟售公告；注意高管常规卖出常属 10b5-1 预设减持计划）。"
-            )
-            for rec in ins["latest"]:
-                lines.append(
-                    f"  - {rec.get('日期', '—')} · {rec.get('姓名', '—')}（{rec.get('身份', '—')}）· "
-                    f"{rec.get('交易', '—')} · {rec.get('股数', '—')} 股 @ {rec.get('每股美元', '—')}"
-                )
-        else:
-            lines.append("- **高管异动（Form 4）**：数据缺失。")
-        if hld:
-            lines.append(
-                f"- **机构持仓（13F，滞后约 45 天）**：报告期末 {hld['quarter_end']}，已载入 {hld['count']} 家机构，首位机构 `{hld['top_holder']}`。"
-            )
-        elif it.get("holders_note"):
-            lines.append(f"- **机构持仓（13F）**：{it['holders_note']}。")
-        if it["errors"]:
-            lines.append(f"- **缺失/降级说明**：{'；'.join(it['errors'])}")
-        lines.append("")
 
-    lines.extend(["## 三、美国宏观环境（FRED）", ""])
-    if macro_series:
-        lines.extend(
+        body_lines.extend(
             [
-                "| 指标 | 最新值 | 观测期 | 较上期变化 | 现实备注 |",
-                "|---|---:|---|---:|---|",
+                f"### {sym} · 截至 {it.get('last_date', '—')}",
+                "",
+                "| 维度 | 核心指标与现实解读 |",
+                "|---|---|",
+                f"| **行情与趋势** | 收盘 **{_money(it.get('close'))}**（单日 {_signed(it.get('day_chg'))}，近 {it.get('window_days', '—')} 日 {_signed(it.get('window_chg'))}）；"
+                f"区间范围 {_money(it.get('window_low'))}–{_money(it.get('window_high'))}，距高点 {_fmt(it.get('from_high'), '%', 1)}；"
+                f"5/15 日均线：{it.get('ma_state', '—')} |",
+                f"| **估值与盈利** | PE {_fmt(st.get('pe'), '×')}（预期 {_fmt(st.get('forward'), '×')}） · PS {_fmt(st.get('ps'), '×')} · "
+                f"净利率 {_fmt(st.get('margin'), '%')} · ROE {_fmt(st.get('roe'), '%')} · EPS {_money(st.get('eps'))} · FCF/股 {_money(st.get('fcf'))} |",
             ]
         )
+        if it.get("dcf_value"):
+            dcf_line = (
+                f"参考估值 **{_money(it['dcf_value'])}/股**（相对现价 {_signed(it.get('dcf_gap'), '%', 1)}），"
+                f"终值占比 {_fmt(it['dcf_term_share'], '%', 1)}（默认 8%/10%/2.5%，终值占比 >70% 时对假设高度敏感）"
+            )
+        else:
+            dcf_line = "未计算（每股自由现金流缺失或非正，不填估算值）"
+        body_lines.append(f"| **DCF 情景参考** | {dcf_line} |")
+
+        if sent:
+            c = sent["counts"]
+            small_note = "；**样本不足 5 条，统计代表性弱**" if sent["total"] < 5 else ""
+            body_lines.append(
+                f"| **新闻情绪 (FinBERT)** | 样本 {sent['total']} 条英文标题：正面 {c['正面']} / 负面 {c['负面']} / 中性 {c['中性']}，"
+                f"净情绪 **{_signed(sent['net'], '%', 1)}**（仅识别英文标题字面语气{small_note}） |"
+            )
+        else:
+            body_lines.append("| **新闻情绪 (FinBERT)** | 数据缺失 |")
+
+        if ins:
+            latest_txt = "；".join(
+                f"{r.get('日期', '—')} {r.get('姓名', '—')}({r.get('交易', '—')} {r.get('股数', '—')}股@{r.get('每股美元', '—')})"
+                for r in ins["latest"][:2]
+            )
+            body_lines.append(
+                f"| **高管交易 (Form 4)** | 近期共 {ins['total']} 笔（买入 **{ins['buys']}** / 卖出 **{ins['sells']}**，滞后 ≤2 交易日，注意区分 10b5-1 常规减持）；"
+                f"最近：{latest_txt} |"
+            )
+        else:
+            body_lines.append("| **高管交易 (Form 4)** | 数据缺失 |")
+
+        if hld:
+            top3 = "、".join(hld["top3"])
+            body_lines.append(
+                f"| **机构持仓 (13F)** | 报告期末 **{hld['quarter_end']}**（滞后约 45 天），已载入 {hld['count']} 家机构；"
+                f"头部机构：{top3} |"
+            )
+        else:
+            body_lines.append(f"| **机构持仓 (13F)** | {it.get('holders_note', '暂不可用')} |")
+
+        if sent and sent["top_headlines"]:
+            body_lines.append("")
+            body_lines.append("**重点英文标题摘录（FinBERT 推理）**：")
+            for title, (lbl, conf) in sent["top_headlines"]:
+                body_lines.append(f"- `{lbl} {conf * 100:.0f}%` {title}")
+
+        if it["errors"]:
+            body_lines.append("")
+            body_lines.append(f"> **缺失/降级说明**：{'；'.join(it['errors'])}")
+        body_lines.append("")
+
+    body_lines.extend(["## 四、美国宏观环境（FRED）", ""])
+    if macro_series:
+        body_lines.extend(
+            [
+                "| 指标 | 最新值 | 观测期 | 较上期 | 较一年前 | 投研含义与发布滞后 |",
+                "|---|---:|---|---:|---:|---|",
+            ]
+        )
+        macro_notes = {
+            "FEDFUNDS": "货币政策基准锚；直接影响无风险利率与估值折现率（月均值）",
+            "UNRATE": "劳动力市场景气度；快速走高常预示放缓风险（月度季调）",
+            "CPIAUCSL": "通胀核心指标；偏离美联储 2.0% 目标制约降息空间（月度同比）",
+            "GDP": "宏观名义总需求规模（季度季调折年率，初值滞后约 1 个月）",
+        }
         for s in macro_series:
-            last = s["values"][-1]
-            diff = last - s["values"][-2]
+            vals = s["values"]
+            last, prev = vals[-1], vals[-2]
+            diff = last - prev
+            step = 4 if s["key"] == "GDP" else 12
+            yoy = (
+                ((last / vals[-1 - step] - 1) * 100 if s["key"] == "GDP" else last - vals[-1 - step])
+                if len(vals) > step
+                else None
+            )
             unit = s["unit"]
             val_txt = f"${last:,.2f} 万亿" if unit == "万亿美元" else f"{last:.2f}%"
             diff_txt = _signed(diff, " 万亿" if unit == "万亿美元" else " pct")
-            note = (
-                f"偏离 2.0% 通胀目标 {_signed(last - 2.0, ' pct')}"
-                if s["key"] == "CPIAUCSL"
-                else "官方历史观测值，存在发布滞后"
+            yoy_txt = (
+                _signed(yoy, "%", 1) if (yoy is not None and s["key"] == "GDP")
+                else (_signed(yoy, " pct") if yoy is not None else "—")
             )
-            lines.append(f"| {s['title']} | {val_txt} | {s['dates'][-1]} | {diff_txt} | {note} |")
+            note = macro_notes.get(s["key"], "官方历史观测值")
+            if s["key"] == "CPIAUCSL":
+                note = f"偏离 2.0% 目标 **{_signed(last - 2.0, ' pct')}**；{note}"
+            body_lines.append(
+                f"| **{s['title']}** | {val_txt} | {s['dates'][-1]} | {diff_txt} | {yoy_txt} | {note} |"
+            )
     else:
-        lines.append("> 宏观数据暂不可用，未填估算值。")
+        body_lines.append("> 宏观数据暂不可用，未填估算值。")
 
-    lines.extend(["", "## 四、自选股组合风险参考（skfolio 风险平价）", ""])
+    body_lines.extend(["", "## 五、自选股组合收益与风险参考（skfolio 风险平价）", ""])
     if port_summary:
-        lines.append(
-            f"- 共同样本：{port_summary['start']} 至 {port_summary['end']}（{port_summary['samples']} 个交易日），"
-            f"组合年化波动率 **{_fmt(port_summary['vol'], '%')}**（等权参考 {_fmt(port_summary.get('equalVol'), '%')}，"
-            f"分散化系数 **{_fmt(port_summary.get('diversificationRatio'), '×')}**）。"
-        )
-        lines.extend(
+        body_lines.extend(
             [
+                f"> **样本窗口**：{port_summary['start']} 至 {port_summary['end']}（{port_summary['samples']} 个共同交易日）",
+                f"- **样本内表现**：模拟组合区间收益 **{_signed(port_summary.get('totalReturn'))}**（等权基准 {_signed(port_summary.get('equalReturn'))}），"
+                f"最大回撤 **{_fmt(port_summary.get('mdd'), '%')}**，年化夏普 **{_fmt(port_summary.get('sharpe'))}**。",
+                f"- **分散化效果**：组合年化波动率 **{_fmt(port_summary['vol'], '%')}**（等权 {_fmt(port_summary.get('equalVol'), '%')}），"
+                f"分散化系数 **{_fmt(port_summary.get('diversificationRatio'), '×')}**。",
                 "",
-                "| 股票 | 模拟权重 | 个股年化波动率 | 风险贡献占比 |",
-                "|---|---:|---:|---:|",
+                "| 标的 | 模拟权重 | 区间收益 | 个股年化波动 | 风险贡献占比 | 风险/权重比 |",
+                "|---|---:|---:|---:|---:|---:|",
             ]
         )
-        for sym, w, vol, rc in zip(
+        ind_rets = port_summary.get("individualReturn") or [None] * len(port_summary["symbols"])
+        for sym, w, r, vol, rc in zip(
             port_summary["symbols"],
             port_summary["weights"],
+            ind_rets,
             port_summary["individual"],
             port_summary["contribution"],
             strict=True,
         ):
-            lines.append(f"| {sym} | {_fmt(w, '%')} | {_fmt(vol, '%')} | {_fmt(rc, '%')} |")
-        lines.append("")
-        lines.append("> 样本内数学模拟权重，仅供参考，非投资建议。")
+            rw = f"{rc / w:.2f}×" if w > 0.01 else "—"
+            body_lines.append(
+                f"| **{sym}** | {_fmt(w, '%')} | {_signed(r)} | {_fmt(vol, '%')} | {_fmt(rc, '%')} | {rw} |"
+            )
+        body_lines.extend(["", "> 风险平价按风险均衡分配权重（不追逐历史涨幅）；样本内模拟仅供参考，非投资建议。"])
     else:
-        lines.append("> 可用共同行情标的不足 2 只或计算失败，跳过组合风险拆解。")
+        body_lines.append("> 可用共同行情标的不足 2 只或计算失败，跳过组合拆解。")
 
     dedup_warnings = list(dict.fromkeys(warnings))
     if dedup_warnings:
-        lines.extend(["", "## 五、异常降级与风险提示", ""])
+        body_lines.extend(["", "## 六、数据降级与异常记录", ""])
         for w in dedup_warnings:
-            lines.append(f"- {w}")
+            body_lines.append(f"- {w}")
 
-    # Deduplicated SourceMeta table
+    # Deduplicated SourceMeta table with compact clickable markdown links
     seen_src = set()
     uniq_sources = []
     for s in sources:
@@ -365,24 +499,25 @@ def generate_watchlist_report(
             seen_src.add(k)
             uniq_sources.append(s)
 
-    lines.extend(
+    src_num = "七" if dedup_warnings else "六"
+    body_lines.extend(
         [
             "",
-            "## 六、数据来源与时效标注（SourceMeta）",
+            f"## {src_num}、数据来源与时效标注（SourceMeta）",
             "",
-            "| 数据项 | 来源 | 抓取时间 (UTC) | 状态 | 许可与说明 | 接口地址 |",
+            "| 数据项 | 来源 | 抓取时间 (UTC) | 状态 | 许可与说明 | 原始接口 |",
             "|---|---|---|---|---|---|",
         ]
     )
     for s in uniq_sources:
         state = "过期缓存" if s["stale"] else "有效"
-        lines.append(
-            f"| {s['label']} | {s['name']} | {s['at'][:19]} | {state} | {s['license']} | {s['url']} |"
+        body_lines.append(
+            f"| {s['label']} | {s['name']} | {s['at'][:16].replace('T', ' ')} | {state} | {s['license']} | [查看来源]({s['url']}) |"
         )
 
-    rule_markdown = "\n".join(lines).strip() + "\n"
+    rule_markdown = "\n".join(header_lines + body_lines).strip() + "\n"
 
-    # Optional D4 AI summary strictly over already-generated rule report
+    # Optional D4 AI summary strictly over already-generated rule report — placed right near the top for readability!
     if include_ai:
         ai_res = llm_summary.summarize(rule_markdown, cfg, transport=ai_transport)
     else:
@@ -390,7 +525,15 @@ def generate_watchlist_report(
             text=None, model=cfg.model, status="skipped", reason="已关闭 AI 摘要选项"
         )
 
-    full_markdown = rule_markdown + "\n" + llm_summary.format_ai_section(ai_res)
+    ai_block = llm_summary.format_ai_section(ai_res).strip()
+    full_markdown = (
+        "\n".join(header_lines).strip()
+        + "\n\n"
+        + ai_block
+        + "\n\n"
+        + "\n".join(body_lines).strip()
+        + "\n"
+    )
 
     out_dir = cfg.root / "reports"
     out_dir.mkdir(parents=True, exist_ok=True)

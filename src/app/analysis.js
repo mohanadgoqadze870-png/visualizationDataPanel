@@ -1767,6 +1767,95 @@ $('#keyForm').onsubmit=async e=>{
 };
 
 const autoDialog=$('#autoDialog');
+let currentReportName='',currentReportMd='',showRawReport=false;
+
+function appendInlineMd(parent,text){
+ const re=/(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\(https?:\/\/[^)]+\))/g;
+ let last=0,m;
+ while((m=re.exec(text))!==null){
+  if(m.index>last)parent.append(document.createTextNode(text.slice(last,m.index)));
+  const tok=m[0];
+  if(tok.startsWith('**')){
+   parent.append(el('strong',tok.slice(2,-2)));
+  }else if(tok.startsWith('`')){
+   const inner=tok.slice(1,-1);
+   const cls=inner.startsWith('正面')?'sent-pos':inner.startsWith('负面')?'sent-neg':'';
+   parent.append(el('code',inner,cls));
+  }else{
+   const lm=/^\[([^\]]+)\]\((https?:\/\/[^)]+)\)$/.exec(tok);
+   if(lm)parent.append(link(lm[1],lm[2]));
+   else parent.append(document.createTextNode(tok));
+  }
+  last=re.lastIndex;
+ }
+ if(last<text.length)parent.append(document.createTextNode(text.slice(last)));
+}
+
+function renderMarkdownReport(md,container){
+ container.replaceChildren();
+ const lines=String(md||'').split(/\r?\n/);
+ let i=0;
+ while(i<lines.length){
+  const line=lines[i];
+  if(!line.trim()){i++;continue}
+  if(line.startsWith('# ')){
+   const h=el('h1');appendInlineMd(h,line.slice(2).trim());container.append(h);i++;continue;
+  }
+  if(line.startsWith('## ')){
+   const h=el('h2');appendInlineMd(h,line.slice(3).trim());container.append(h);i++;continue;
+  }
+  if(line.startsWith('### ')){
+   const h=el('h3');appendInlineMd(h,line.slice(4).trim());container.append(h);i++;continue;
+  }
+  if(line.startsWith('> ')){
+   const bq=el('blockquote');
+   while(i<lines.length&&lines[i].startsWith('> ')){
+    const p=el('p');appendInlineMd(p,lines[i].slice(2).trim());bq.append(p);i++;
+   }
+   container.append(bq);continue;
+  }
+  if(line.startsWith('|')&&i+1<lines.length&&/^\|[\s:|-]+\|$/.test(lines[i+1].trim())){
+   const parseRow=s=>s.trim().replace(/^\|/,'').replace(/\|$/,'').split('|').map(c=>c.trim());
+   const headers=parseRow(line);
+   i+=2;
+   const wrap=el('div','','scroll'),t=el('table');
+   const hr=t.createTHead().insertRow();
+   headers.forEach(c=>hr.append(el('th',c)));
+   const tb=t.createTBody();
+   while(i<lines.length&&lines[i].trim().startsWith('|')){
+    const cells=parseRow(lines[i]);
+    const tr=tb.insertRow();
+    cells.forEach((c,ci)=>{
+     const td=el('td');
+     const plain=c.replace(/\*\*/g,'').trim();
+     if(ci>0&&/^\+\d[\d.,]*%/.test(plain))td.className='num-up';
+     else if(ci>0&&/^-\d[\d.,]*%/.test(plain))td.className='num-down';
+     appendInlineMd(td,c);
+     tr.append(td);
+    });
+    i++;
+   }
+   wrap.append(t);container.append(wrap);continue;
+  }
+  if(/^\s*-\s+/.test(line)){
+   const ul=el('ul');
+   while(i<lines.length&&/^\s*-\s+/.test(lines[i])){
+    const li=el('li');appendInlineMd(li,lines[i].replace(/^\s*-\s+/,''));ul.append(li);i++;
+   }
+   container.append(ul);continue;
+  }
+  const p=el('p');appendInlineMd(p,line);container.append(p);i++;
+ }
+}
+
+function syncReportView(){
+ const hasDoc=Boolean(currentReportMd);
+ $('#reportTools').hidden=!hasDoc;
+ $('#reportRich').hidden=!hasDoc||showRawReport;
+ $('#reportPreview').hidden=!hasDoc||!showRawReport;
+ $('#reportModeBtn').textContent=showRawReport?'排版阅读':'查看源码';
+}
+
 function renderAutomation(snap){
  $('#autoMeta').textContent='时区：'+snap.timezone+' · 当前持久化自选股：'+snap.watchlist.join(', ');
  const jBox=$('#autoJobs');
@@ -1790,14 +1879,15 @@ function renderAutomation(snap){
  rBox.replaceChildren();
  if(!snap.reports.length){
   rBox.append(el('span','尚无已生成的日报，点击上方「立即生成今日日报」即可产出 reports/YYYY-MM-DD_watchlist.md。','muted-cell'));
-  $('#reportPreview').hidden=true;
+  currentReportMd='';currentReportName='';syncReportView();
  }else{
-  for(const rep of snap.reports){
+  snap.reports.forEach((rep,idx)=>{
    const b=el('button',rep.name);
    b.type='button';
    b.onclick=()=>openReport(rep.name,b);
    rBox.append(b);
-  }
+   if(idx===0&&!currentReportName)openReport(rep.name,b);
+  });
  }
 }
 
@@ -1811,21 +1901,46 @@ async function loadAutomation(){
  }catch{
   $('#autoJobs').replaceChildren(el('div','当前运行中的本地服务尚未加载 P4 路由；重启一次本地服务（或终端执行 .venv/bin/python -m src.scheduler --run-now）即可启用网页内一键出报与定时监控。','empty-note'));
   $('#autoReports').replaceChildren();
-  $('#reportPreview').hidden=true;
+  currentReportMd='';currentReportName='';syncReportView();
  }
 }
 
 async function openReport(name,btn){
  for(const b of $('#autoReports').children)b.setAttribute('aria-pressed',String(b===btn));
- const prev=$('#reportPreview');
- prev.hidden=false;prev.textContent='正在读取 '+name+' …';
+ currentReportName=name;
+ $('#reportTools').hidden=false;
+ $('#reportRich').hidden=showRawReport;
+ $('#reportPreview').hidden=!showRawReport;
+ $('#reportRich').replaceChildren(el('div','正在读取 '+name+' …','empty-note'));
+ $('#reportPreview').textContent='正在读取 '+name+' …';
  try{
   const r=await (await fetch('/report?name='+encodeURIComponent(name))).json();
-  prev.textContent=r.error||r.markdown;
+  currentReportMd=r.error||r.markdown||'';
+  $('#reportPreview').textContent=currentReportMd;
+  renderMarkdownReport(currentReportMd,$('#reportRich'));
+  syncReportView();
  }catch{
-  prev.textContent='读取报告失败。';
+  currentReportMd='';
+  $('#reportRich').replaceChildren(el('div','读取报告失败。','empty-note'));
  }
 }
+
+$('#reportModeBtn').onclick=()=>{showRawReport=!showRawReport;syncReportView()};
+$('#reportCopyBtn').onclick=async()=>{
+ if(!currentReportMd)return;
+ try{
+  await navigator.clipboard.writeText(currentReportMd);
+  const b=$('#reportCopyBtn');b.textContent='已复制 ✓';
+  setTimeout(()=>{b.textContent='复制 Markdown'},1500);
+ }catch{}
+};
+$('#reportDownloadBtn').onclick=()=>{
+ if(!currentReportMd||!currentReportName)return;
+ const blob=new Blob([currentReportMd],{type:'text/markdown;charset=utf-8'});
+ const href=URL.createObjectURL(blob);
+ const a=document.createElement('a');a.href=href;a.download=currentReportName;a.click();
+ setTimeout(()=>URL.revokeObjectURL(href),1000);
+};
 
 async function triggerJob(jobId,btn){
  btn.disabled=true;

@@ -27,22 +27,43 @@ body{background:var(--canvas);font-variant-numeric:tabular-nums}
 #keyMsg,#autoMsg{margin:0;font-size:13px;font-weight:600;color:var(--accent)}
 
 /* P4 Automation & Daily Report Dialog */
-.auto-dialog{width:min(760px,94vw)}
+.auto-dialog{width:min(980px,95vw);max-height:90vh}
 .auto-actions{display:flex;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:10px}
 .auto-check{display:inline-flex;align-items:center;gap:6px;font-size:13px;color:var(--ink-2);cursor:pointer}
 .auto-check input{width:auto}
-.auto-jobs{display:grid;gap:8px;margin:10px 0 14px}
-.auto-job{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:10px 12px;border-radius:10px;border:1px solid var(--line);background:var(--surface-soft)}
+.auto-jobs{display:grid;gap:7px;margin:10px 0 14px}
+.auto-job{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:9px 12px;border-radius:10px;border:1px solid var(--line);background:var(--surface-soft)}
 .auto-job-main{display:grid;gap:3px;min-width:0}
 .auto-job-head{display:flex;align-items:center;flex-wrap:wrap;gap:7px;font-size:13.5px;color:var(--ink)}
 .auto-job-sub{font-size:12px;color:var(--dim);overflow-wrap:anywhere}
 .auto-job button{padding:5px 11px;font-size:12.5px;height:auto;flex-shrink:0}
 .auto-reports-wrap{border-top:1px solid var(--line);padding-top:12px}
-.auto-reports-wrap h3{font-size:14px;margin:0 0 8px}
+.reports-bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:8px}
+.reports-bar h3{font-size:14.5px;margin:0}
+.report-tools{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.report-tools button{padding:4px 10px;font-size:12px;height:auto}
 .auto-reports{display:flex;flex-wrap:wrap;gap:7px;margin-bottom:10px}
 .auto-reports button{padding:5px 10px;font:600 12.5px var(--mono);border-radius:8px;background:var(--surface-soft);border:1px solid var(--line-strong);color:var(--ink-2)}
 .auto-reports button[aria-pressed=true],.auto-reports button:hover{background:var(--mint);border-color:var(--accent);color:var(--accent)}
-.report-preview{max-height:320px;overflow:auto;padding:14px;border-radius:10px;background:#f7faf9;border:1px solid var(--line);font:12.5px/1.65 var(--mono);white-space:pre-wrap;color:var(--ink);margin:0}
+.report-preview{max-height:54vh;overflow:auto;padding:14px;border-radius:10px;background:#f7faf9;border:1px solid var(--line);font:12.5px/1.65 var(--mono);white-space:pre-wrap;color:var(--ink);margin:0}
+
+/* Rich Editorial Daily Report Reader */
+.report-rich{max-height:58vh;overflow:auto;padding:20px 24px;border-radius:12px;background:var(--surface);border:1px solid var(--line);color:var(--ink);line-height:1.7;font-size:14px}
+.report-rich h1{font-size:21px;margin:0 0 12px;padding-bottom:10px;border-bottom:2px solid var(--ink);letter-spacing:-.3px}
+.report-rich h2{font-size:16px;margin:20px 0 10px;padding:6px 10px;border-left:4px solid var(--accent);background:#f3f8f6;border-radius:0 8px 8px 0;color:var(--ink)}
+.report-rich h3{font-size:15px;margin:16px 0 8px;color:var(--accent);font-weight:700}
+.report-rich p{margin:8px 0;color:var(--ink-2)}
+.report-rich blockquote{margin:10px 0;padding:10px 14px;border-left:3.5px solid #c97b23;background:var(--warn-bg);border-radius:0 10px 10px 0;color:#6c4316;font-size:13px}
+.report-rich blockquote p{margin:3px 0;color:inherit}
+.report-rich ul{margin:8px 0 12px;padding-left:20px}
+.report-rich li{margin:5px 0;color:var(--ink-2)}
+.report-rich code{font:600 12px var(--mono);padding:1px 6px;border-radius:5px;background:#eef3f2;color:var(--ink)}
+.report-rich code.sent-pos{background:var(--up-bg);color:var(--up)}
+.report-rich code.sent-neg{background:var(--down-bg);color:var(--down)}
+.report-rich .scroll{max-height:360px;margin:10px 0 14px;border:1px solid var(--line);border-radius:10px}
+.report-rich table{font-size:13px}
+.report-rich td,.report-rich th{padding:8px 10px}
+.report-rich td:nth-child(2){white-space:normal;min-width:120px}
 .ai-result{margin-bottom:0}
 .ai-badge{display:inline-flex;align-items:center;padding:3px 10px;border-radius:999px;background:var(--warn-bg);color:var(--warn);font-size:12px;font-weight:600;margin-bottom:10px}
 .ai-text{margin:0;white-space:pre-wrap;font:14px/1.75 "PingFang SC",-apple-system,sans-serif;color:var(--ink)}

@@ -155,9 +155,10 @@ def test_daily_report_generation_and_security(tmp_path, monkeypatch):
     assert res.path.is_file()
     assert res.ai_status == "skipped"
     assert "合规声明" in res.markdown
+    assert "今日核心速览与异动雷达" in res.markdown
     assert "数据来源与时效标注（SourceMeta）" in res.markdown
     assert "NVDA" in res.markdown and "AAPL" in res.markdown
-    assert "组合风险参考" in res.markdown
+    assert "组合收益与风险参考" in res.markdown
 
     listed = report.list_reports(tmp_path)
     assert len(listed) == 1 and listed[0]["name"] == "2026-12-28_watchlist.md"

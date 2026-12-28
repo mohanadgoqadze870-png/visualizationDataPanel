@@ -97,8 +97,16 @@
   <p id="autoMsg" role="status"></p>
   <div id="autoJobs" class="auto-jobs"></div>
   <div class="auto-reports-wrap">
-    <h3>已生成日报（reports/）</h3>
+    <div class="reports-bar">
+      <h3>已生成日报（reports/）</h3>
+      <div id="reportTools" class="report-tools" hidden>
+        <button type="button" id="reportModeBtn" class="ghost-btn">查看源码</button>
+        <button type="button" id="reportCopyBtn" class="ghost-btn">复制 Markdown</button>
+        <button type="button" id="reportDownloadBtn" class="ghost-btn">下载 .md</button>
+      </div>
+    </div>
     <div id="autoReports" class="auto-reports"></div>
+    <div id="reportRich" class="report-rich" hidden></div>
     <pre id="reportPreview" class="report-preview" hidden></pre>
   </div>
 </dialog>
