@@ -84,16 +84,32 @@ const options={
 function portfolioSymbols(){
  return [...new Set(String(options.symbols||'').split(',').map(x=>x.trim().toUpperCase()).filter(valid))].slice(0,6);
 }
+function clearWorkspaceForMessage(msg){
+ seq++;
+ for(const chart of charts)chart.dispose();
+ charts=[];
+ $('#sections').replaceChildren();
+ $('#takeaway').replaceChildren();
+ $('#takeaway').className='takeaway';
+ $('#period').textContent='';
+ $('#computedAt').textContent='';
+ $('#refs').replaceChildren();
+ setSubnav([]);
+ $('#workspace').hidden=true;
+ $('#message2').className='';
+ $('#message2').textContent=msg;
+}
 function setPortfolioSymbols(list,autoRun=true){
  const next=[...new Set(list.map(x=>x.trim().toUpperCase()).filter(valid))].slice(0,6);
  options.symbols=next.join(',');
  renderPortfolioBar();
- if(!autoRun)return;
  if(next.length<2){
-  $('#message2').className='';
-  $('#message2').textContent='当前仅选了 '+next.length+' 只股票，请在右侧搜索框再添加至少 '+(2-next.length)+' 只即可自动计算组合风险。';
+  if(tab==='portfolio'){
+   clearWorkspaceForMessage('当前仅选了 '+next.length+' 只股票，请在右侧搜索框再添加至少 '+(2-next.length)+' 只即可自动计算组合风险。');
+  }
   return;
  }
+ if(!autoRun)return;
  run();
 }
 
@@ -667,7 +683,7 @@ async function postJson(path,body,token,timeoutMs=45000){
 
 function collectDataSource(sources,warnings,res,label){
  if(!res||res.error)return;
- sources.push({name:res.source,label,at:res.at,url:res.endpoint,stale:Boolean(res.stale)});
+ sources.push({name:res.source,label,at:res.at,url:res.endpoint,stale:Boolean(res.stale),note:res.license||res.note||''});
  if(res.stale)warnings.push(label+' 使用过期缓存');
  if(res.warning)warnings.push(res.warning);
 }
@@ -707,18 +723,27 @@ const pageHandlers={
   };
  },
 
- // PAGE 2: 02 机构与高管 (13F 机构持仓 + 伯克希尔 13F 季度变动 + Form 4 高管交易)
+ // PAGE 2: 02 机构与高管 (13F 机构持仓 + 伯克希尔 13F 季度变动 + 近 90 天 Form 4 高管交易)
  async institutional(token){
+  const fetchInsiders=async()=>{
+   if(enabledKeys.SEC_USER_AGENT){
+    try{
+     const secRes=await postJson('/data',{symbol,field:'form4'},token);
+     if(secRes&&!secRes.error)return secRes;
+    }catch{}
+   }
+   return postJson('/data',{symbol,field:'insiders'},token).catch(()=>({error:'Form 4 高管交易拉取失败'}));
+  };
   const [holders,insiders,berkshireDiff]=await Promise.all([
    postJson('/data',{symbol,field:'holders'},token).catch(()=>({error:'13F 机构持仓拉取失败'})),
-   postJson('/data',{symbol,field:'insiders'},token).catch(()=>({error:'Form 4 高管交易拉取失败'})),
+   fetchInsiders(),
    enabledKeys.SEC_USER_AGENT
     ?postJson('/data',{symbol,field:'berkshire_diff'},token).catch(()=>({error:'伯克希尔 13F 季度变动拉取失败'}))
     :Promise.resolve({needsSec:true})
   ]);
   const sources=[],warnings=[];
   collectDataSource(sources,warnings,holders,symbol+' 13F 机构持仓');
-  collectDataSource(sources,warnings,insiders,symbol+' Form 4 高管交易');
+  collectDataSource(sources,warnings,insiders,symbol+(insiders?.coverage==='sec_official'?' SEC 官方 Form 4':' Form 4 摘录'));
   if(!berkshireDiff.needsSec)collectDataSource(sources,warnings,berkshireDiff,'伯克希尔 13F 季度变动');
   return {
    computed:new Date().toISOString(),
@@ -872,7 +897,7 @@ const pageRenderers={
    ];
    if(valData)lines.push('简化DCF：估值 '+money(valData.value)+'/股，较现价 '+signedPct(valGap,1)+'，终值占比 '+pct(valData.residual/valData.value*100,1)+'，PE '+fmt(valData.pe,'×')+'，EPS '+money(valData.eps)+'，FCF/股 '+money(valData.fcf));
    if(peersData)lines.push('同业对比：'+peersData.rows.map(r=>r.symbol+'(PE='+fmt(r.pe,'×')+', 净利率='+pct(r.margin)+', ROE='+pct(r.roe)+')').join('；')+'；同业中位数 PE='+fmt(peersData.median.pe,'×')+'、净利率='+pct(peersData.median.margin));
-   const srcLabels=[...document.querySelectorAll('#refs a')].map(a=>a.textContent).slice(0,6);
+   const srcLabels=[...document.querySelectorAll('#refs a')].map(a=>a.textContent);
    if(srcLabels.length)lines.push('数据来源标注：'+srcLabels.join(' | '));
    try{
     if(!panelToken){
@@ -906,31 +931,72 @@ const pageRenderers={
 
  institutional(bundle){
   const {holders,insiders,berkshireDiff}=bundle;
-  setSubnav([['sec-13f','13F 机构持仓'],['sec-berkshire','伯克希尔 13F 季度变动'],['sec-form4','Form 4 高管交易']]);
+  setSubnav([['sec-13f','13F 机构持仓'],['sec-berkshire','伯克希尔 13F 季度变动'],['sec-form4','近 90 天 Form 4']]);
 
-  const hRows=!holders.error&&Array.isArray(holders.rows)?holders.rows:[];
-  const iRows=!insiders.error&&Array.isArray(insiders.rows)?insiders.rows:[];
+  const hasHolders=!holders.error&&Array.isArray(holders.rows);
+  const hasInsiders=!insiders.error&&Array.isArray(insiders.rows);
+  const hRows=hasHolders?holders.rows:[];
+  const iRows=hasInsiders?insiders.rows:[];
 
   const quarterEnd=hRows[0]?.['报告期末']||'—';
-  const buys=iRows.filter(r=>/buy|purchase/i.test(String(r['交易']||'')));
-  const sells=iRows.filter(r=>/sale|sell/i.test(String(r['交易']||'')));
-  const others=iRows.length-buys.length-sells.length;
+  const isSecForm4=hasInsiders&&insiders.coverage==='sec_official';
+  const windowRange=(insiders.window_start&&insiders.window_end)?(insiders.window_start+' 至 '+insiders.window_end):'近 90 天';
+  const coverageLabel=isSecForm4?'SEC 官方 Form 4':'Finviz 近 90 日摘录（非全量）';
+  const buys=hasInsiders?iRows.filter(r=>/buy|purchase/i.test(String(r['交易']||''))||String(r['代码']||'').toUpperCase()==='P'):[];
+  const sells=hasInsiders?iRows.filter(r=>/sale|sell/i.test(String(r['交易']||''))||String(r['代码']||'').toUpperCase()==='S'):[];
+  const others=hasInsiders?(iRows.length-buys.length-sells.length):0;
 
-  $('#period').textContent='13F 机构季度持仓（截止 '+quarterEnd+'，滞后约 45 天）　·　Form 4 内部人交易监控（披露滞后 ≤2 交易日）';
+  $('#period').textContent='13F 机构季度持仓（截止 '+quarterEnd+'，滞后约 45 天）　·　Form 4 内部人交易（'+windowRange+' · '+(hasInsiders?coverageLabel:'数据缺失')+'）';
 
-  const netBias=sells.length>buys.length*2&&sells.length>=3?'内部人以常规减持/兑现为主':buys.length>sells.length&&buys.length>=1?'出现内部人主动增持信号':'近阶段买卖记录较为均衡或有限';
-  renderTakeaway({
-   tone:sells.length>0&&buys.length===0?'warn':buys.length>0?'up':'',
-   pill:'筹码与内部人监控',
-   headline:symbol+' '+netBias+'（Form 4：卖出 '+sells.length+' 笔 / 买入 '+buys.length+' 笔）；13F 持仓截止 '+quarterEnd,
-   body:'现实解读注意：美股高管大量卖出常属于提前数月设定的 10b5-1 自动化减持计划或股权激励缴税，单一减持不必然看空；而高管自掏腰包在公开市场买入（Buy）往往具备更强信号价值。13F 仅覆盖报告期末多头美股持仓，存在约 45 天滞后且不含空头/期权对冲。',
-   tags:[
-    {text:'13F 截止日 '+quarterEnd+'（滞后约 45 天）',kind:'caution'},
-    {text:'Form 4 卖出 '+sells.length+' 笔',kind:sells.length?'caution':''},
-    {text:'Form 4 买入 '+buys.length+' 笔',kind:buys.length?'good':''},
-    {text:'已排除拟售公告 (Form 144)',kind:''}
-   ]
-  });
+  if(!hasInsiders&&!hasHolders){
+   renderTakeaway({
+    tone:'warn',
+    pill:'数据降级 / 暂缺',
+    headline:symbol+' 机构持仓与高管交易数据均未成功获取，暂不输出方向性结论',
+    body:'13F 机构持仓：'+(holders.error||'未返回数据')+'；Form 4 高管交易：'+(insiders.error||'未返回数据')+'。系统不会将缺失数据按 0 笔处理，请检查网络或配置 SEC 联系信息后点击「强制刷新」。',
+    tags:[
+     {text:'13F 获取失败',kind:'caution'},
+     {text:'Form 4 获取失败',kind:'caution'}
+    ]
+   });
+  }else if(!hasInsiders){
+   renderTakeaway({
+    tone:'warn',
+    pill:'部分数据缺失',
+    headline:symbol+' Form 4 高管交易获取失败，暂仅展示 13F 机构持仓（截止 '+quarterEnd+'）',
+    body:'高管交易接口返回异常（'+(insiders.error||'数据缺失')+'），系统已停止生成内部人买卖方向结论，避免误将缺失当作零笔交易。13F 持仓存在约 45 天滞后且不含空头/期权对冲。',
+    tags:[
+     {text:'13F 截止日 '+quarterEnd+'（滞后约 45 天）',kind:'caution'},
+     {text:'Form 4 数据缺失',kind:'caution'}
+    ]
+   });
+  }else if(iRows.length===0){
+   renderTakeaway({
+    tone:'',
+    pill:'筹码与内部人监控',
+    headline:symbol+' 近 90 天（'+windowRange+'）未检索到已成交 Form 4 买卖记录；13F 持仓截止 '+quarterEnd,
+    body:'本次已按交易日期严格限定在 '+windowRange+'（'+coverageLabel+'），该窗口内无已成交非衍生品买卖申报。'+(isSecForm4?'':'Finviz 仅展示公开摘录，配置 SEC 联系信息可直连 SEC 官方全量 Form 4。')+'13F 仅覆盖报告期末多头美股持仓，存在约 45 天滞后。',
+    tags:[
+     {text:'13F 截止日 '+quarterEnd+'（滞后约 45 天）',kind:'caution'},
+     {text:'窗口 '+windowRange,kind:''},
+     {text:coverageLabel,kind:isSecForm4?'good':'caution'}
+    ]
+   });
+  }else{
+   const netBias=sells.length>buys.length*2&&sells.length>=3?'近 90 天内部人以常规减持/兑现为主':buys.length>sells.length&&buys.length>=1?'近 90 天出现内部人主动增持信号':'近 90 天买卖记录较为均衡或有限';
+   renderTakeaway({
+    tone:sells.length>0&&buys.length===0?'warn':buys.length>0?'up':'',
+    pill:'筹码与内部人监控',
+    headline:symbol+' '+netBias+'（'+windowRange+'：卖出 '+sells.length+' 笔 / 买入 '+buys.length+' 笔）；13F 持仓截止 '+quarterEnd,
+    body:'现实解读注意：上述统计严格限定于 '+windowRange+'（'+coverageLabel+'）。美股高管大量卖出常属于提前数月设定的 10b5-1 自动化减持计划或股权激励缴税，单一减持不必然看空；而高管自掏腰包在公开市场买入（Buy/P）往往具备更强信号价值。13F 存在约 45 天滞后且不含空头/期权对冲。',
+    tags:[
+     {text:'13F 截止日 '+quarterEnd+'（滞后约 45 天）',kind:'caution'},
+     {text:'近 90 天卖出 '+sells.length+' 笔',kind:sells.length?'caution':''},
+     {text:'近 90 天买入 '+buys.length+' 笔',kind:buys.length?'good':''},
+     {text:coverageLabel,kind:isSecForm4?'good':'caution'}
+    ]
+   });
+  }
 
   // Section 1: 13F
   const s1=createSection('sec-13f','PART 01','13F 机构持仓','季末机构多头持仓分布 · 披露滞后约 45 天');
@@ -973,10 +1039,11 @@ const pageRenderers={
    const cntAdd=bRows.filter(r=>r['变动类型']==='增持').length;
    const cntCut=bRows.filter(r=>r['变动类型']==='减持').length;
    const cntExit=bRows.filter(r=>r['变动类型']==='清仓').length;
+   const cntMiss=bRows.filter(r=>r['变动类型']==='数据缺失').length;
    kpiGrid(sB.sec,[
     {label:'对比报告期',value:currQ,delta:'上期 '+prevQ,deltaTone:'warn',sub:'披露滞后约 45 天，不含期权',tip:'对比伯克希尔最近两份 SEC 13F-HR 申报，按 CUSIP 聚合普通股持仓。'},
     {label:'新进 / 增持',value:cntNew+' / '+cntAdd,valTone:(cntNew+cntAdd)>0?'up':'',delta:'新进 '+cntNew+' · 增持 '+cntAdd,deltaTone:'up',sub:'加仓或建仓标的数量',tip:'相对上一季度新增建仓或持股数增加的公司数量。'},
-    {label:'减持 / 清仓',value:cntCut+' / '+cntExit,valTone:(cntCut+cntExit)>0?'down':'',delta:'减持 '+cntCut+' · 清仓 '+cntExit,deltaTone:'warn',sub:'减仓或退出标的数量',tip:'相对上一季度持股数减少或完全清仓的公司数量。'},
+    {label:'减持 / 清仓',value:cntCut+' / '+cntExit,valTone:(cntCut+cntExit)>0?'down':'',delta:'减持 '+cntCut+' · 清仓 '+cntExit,deltaTone:'warn',sub:cntMiss?'另有 '+cntMiss+' 项字段缺失未归类清仓':'减仓或退出标的数量',tip:'相对上一季度持股数减少或完全清仓的公司数量；字段缺失项单独标注，绝不误判清仓。'},
     {label:'覆盖持仓总数',value:bRows.length+' 只',delta:'不含期权头寸',deltaTone:'neutral',sub:'按市值变动绝对值排序',tip:'两期合并去重后的普通股 CUSIP 总数。'}
    ]);
 
@@ -988,12 +1055,14 @@ const pageRenderers={
    let pick='变动项';
    const cats=[
     ['变动项',cntNew+cntAdd+cntCut+cntExit],
-    ['新进',cntNew],['增持',cntAdd],['减持',cntCut],['清仓',cntExit],['全部',bRows.length]
+    ['新进',cntNew],['增持',cntAdd],['减持',cntCut],['清仓',cntExit],
+    ...(cntMiss?[['数据缺失',cntMiss]]:[]),
+    ['全部',bRows.length]
    ];
    function drawDiff(){
     tbody.replaceChildren();
     for(const b of filter.children)b.setAttribute('aria-pressed',String(b.dataset.pick===pick));
-    const filtered=bRows.filter(r=>pick==='全部'?true:pick==='变动项'?r['变动类型']!=='不变':r['变动类型']===pick);
+    const filtered=bRows.filter(r=>pick==='全部'?true:pick==='变动项'?(r['变动类型']!=='不变'&&r['变动类型']!=='数据缺失'):r['变动类型']===pick);
     if(!filtered.length){
      const tr=tbody.insertRow(),td=el('td','该分类下无持仓记录。','muted-cell');
      td.colSpan=7;tr.append(td);return;
@@ -1001,7 +1070,7 @@ const pageRenderers={
     for(const r of filtered.slice(0,50)){
      const tr=tbody.insertRow();
      const act=r['变动类型']||'—';
-     const bCls=(act==='新进'||act==='增持')?'buy':(act==='减持'||act==='清仓')?'sell':'';
+     const bCls=(act==='新进'||act==='增持')?'buy':(act==='减持'||act==='清仓')?'sell':act==='数据缺失'?'warn':'';
      const tdCo=el('td',r['公司']||'—');
      const tdCusip=el('td',r['CUSIP']||'—','muted-cell');
      const tdAct=el('td');tdAct.append(el('span',act,'inline-badge'+(bCls?' '+bCls:'')));
@@ -1027,36 +1096,46 @@ const pageRenderers={
    sB.sec.append(el('div',berkshireDiff?.error||'暂未获取到伯克希尔 13F 季度变动数据。','empty-note'));
   }
 
-  // Section 3: Form 4
-  const s2=createSection('sec-form4','PART 03','Form 4 高管与内部人交易监控','披露滞后 ≤2 个交易日 · 已排除拟售公告');
-  if(iRows.length){
+  // Section 3: Form 4 (严格近 90 天窗口)
+  const s2=createSection('sec-form4','PART 03','近 90 天 Form 4 高管与内部人交易监控','统计窗口 '+windowRange+' · '+coverageLabel+' · 披露滞后 ≤2 个交易日');
+  if(!hasInsiders){
+   s2.sec.append(el('div','Form 4 高管交易数据获取失败：'+(insiders.error||'未知错误')+'。请检查网络后刷新，或配置 SEC 联系信息直连官方申报。','empty-note'));
+  }else if(iRows.length){
    kpiGrid(s2.sec,[
-    {label:'近期申报笔数',value:iRows.length+' 笔',delta:'已排除拟售公告',deltaTone:'neutral',sub:'来自 SEC Form 4 摘录',tip:'仅纳入已实际发生的 SEC Form 4 交易申报，已剔除尚未执行的 Form 144 拟售预告。'},
-    {label:'公开卖出笔数',value:sells.length+' 笔',valTone:sells.length?'down':'',delta:sells.length?'注意区分 10b5-1 计划':'无近期卖出',deltaTone:sells.length?'warn':'up',sub:'占监控记录 '+pct(sells.length/iRows.length*100,0),tip:'高管卖出常见于既定 10b5-1 交易计划或行权缴税，需结合金额与持股比例综合判断。'},
-    {label:'公开买入笔数',value:buys.length+' 笔',valTone:buys.length?'up':'',delta:buys.length?'存在主动增持':'暂无公开买入',deltaTone:buys.length?'up':'neutral',sub:'真金白银买入信号更强',tip:'内部人在二级市场自愿购入股票，通常被视作较强的信心信号。'},
-    {label:'行权及其他',value:others+' 笔',delta:'期权行权 / 赠与等',deltaTone:'neutral',sub:'非直接二级市场买卖',tip:'包含期权行权（Option Exercise）等非公开市场买卖变动。'}
+    {label:'近 90 天申报笔数',value:iRows.length+' 笔',delta:coverageLabel,deltaTone:isSecForm4?'up':'warn',sub:'窗口 '+windowRange+' · 已排除拟售公告',tip:'严格按交易日期筛选近 90 天已成交 Form 4 申报，并已剔除尚未执行的 Form 144 拟售预告。'},
+    {label:'近 90 天公开卖出',value:sells.length+' 笔',valTone:sells.length?'down':'',delta:sells.length?'注意区分 10b5-1 计划':'窗口内无卖出',deltaTone:sells.length?'warn':'up',sub:'占近 90 天记录 '+pct(sells.length/iRows.length*100,0),tip:'高管卖出常见于既定 10b5-1 交易计划或行权缴税，需结合金额与持股比例综合判断。'},
+    {label:'近 90 天公开买入',value:buys.length+' 笔',valTone:buys.length?'up':'',delta:buys.length?'存在主动增持':'窗口内无公开买入',deltaTone:buys.length?'up':'neutral',sub:'真金白银买入信号更强',tip:'内部人在二级市场自愿购入股票（Buy / 代码 P），通常被视作较强的信心信号。'},
+    {label:'行权及其他',value:others+' 笔',delta:'期权行权 / 赠与等',deltaTone:'neutral',sub:'非直接二级市场买卖',tip:'包含期权行权（Option Exercise / 代码 M）等非公开市场买卖变动。'}
    ]);
 
    const rows=iRows.map(r=>{
-    const tx=String(r['交易']||'');
-    const isBuy=/buy|purchase/i.test(tx);
-    const isSell=/sale|sell/i.test(tx);
+    const tx=String(r['交易']||r['代码']||'');
+    const isBuy=/buy|purchase/i.test(tx)||String(r['代码']||'').toUpperCase()==='P';
+    const isSell=/sale|sell/i.test(tx)||String(r['代码']||'').toUpperCase()==='S';
     const badge=isBuy?'买入':isSell?'卖出':'其他';
     const badgeCls=isBuy?'buy':isSell?'sell':'warn';
     const filing=/^https:\/\//i.test(r['申报']||'')?link('SEC 原文',r['申报']):el('span','—');
     return [
      r['日期']||'—',
-     r['姓名']||'—',
+     r['姓名']||r['申报人']||'—',
      {text:r['身份']||'—',cls:'muted-cell'},
      {text:tx||'—',badge,badgeCls},
-     r['股数']??'—',
-     r['每股美元']??'—',
+     r['股数']??r['数量']??'—',
+     r['每股美元']??r['价格']??'—',
      filing
     ];
    });
-   table(s2.sec,'Form 4 内部人交易记录',['日期','申报人','职务/身份','交易类型','变动股数','每股美元','原始申报'],rows,{sub:'点击「SEC 原文」可直接核查美国证监会原始 XML 申报单',initialLimit:12});
+   table(s2.sec,'近 90 天 Form 4 内部人交易记录（'+windowRange+'）',['日期','申报人','职务/身份','交易类型','变动股数','每股美元','原始申报'],rows,{sub:isSecForm4?'来源：SEC EDGAR 官方 XML 全量申报，点击「SEC 原文」核查':'来源：Finviz 近 90 日摘录（非全量，填 SEC 联系信息可切换官方全量）',initialLimit:12});
   }else{
-   s2.sec.append(el('div',insiders.error||'当前未抓取到近期 Form 4 内部人交易记录。','empty-note'));
+   const emptyTxt='在近 90 天统计窗口（'+windowRange+'，'+coverageLabel+'）内未检索到已成交 Form 4 买卖记录'+(insiders.excluded_old?'（已剔除 '+insiders.excluded_old+' 条超期旧记录）':'')+'。';
+   const note=el('div',emptyTxt,'empty-note');
+   if(!isSecForm4){
+    note.append(' ');
+    const cfgBtn=el('button','配置 SEC 联系信息查官方全量','ghost-btn');
+    cfgBtn.type='button';cfgBtn.onclick=()=>$('#keyBtn').click();
+    note.append(cfgBtn);
+   }
+   s2.sec.append(note);
   }
 
   return [
@@ -1180,15 +1259,24 @@ const pageRenderers={
   });
 
   const dGrid=el('div','','detail-grid');sec.append(dGrid);
-  const grossTotal=serverFeeApplied?(d.total+d.trades*(selectedFeeBps/100)):d.total;
-  const costRows=[
+  const scenarios=Array.isArray(d.costScenarios)&&d.costScenarios.length?d.costScenarios:null;
+  const costRows=scenarios?[
+   ...scenarios.map(sc=>({
+    cls:sc.active?'row-focus':'',
+    cells:[
+     sc.active?{text:sc.label,badge:'当前',badgeCls:'buy'}:sc.label,
+     {text:signedPct(sc.total),cls:tone(sc.total)?'num-'+tone(sc.total):''},
+     {text:pct(sc.mdd),cls:sc.mdd<-0.005?'num-down':''},
+     pct(exposure,1),
+     {text:Math.abs(sc.feeDrag)<0.0005?'0.00%':signedPct(sc.feeDrag),cls:'muted-cell'}
+    ]
+   })),
+   {cells:['买入持有基准（0% 费率，一次性建仓）',{text:signedPct(d.hold),cls:tone(d.hold)?'num-'+tone(d.hold):''},{text:pct(holdMdd),cls:holdMdd<-0.005?'num-down':''},'100.0%',{text:'不扣费基准',cls:'muted-cell'}]}
+  ]:[
    {cls:'row-focus',cells:[{text:'当前策略（'+fmt(selectedFeeBps/100,'%',2)+' 单边成本）'},{text:signedPct(netTotal),cls:tone(netTotal)?'num-'+tone(netTotal):''},pct(d.mdd),pct(exposure,1),{text:d.trades?'-'+pct(d.trades*(selectedFeeBps/100)):'0.00%',cls:'muted-cell'}]},
-   {cells:['理论无摩擦（0.00%）',{text:signedPct(grossTotal),cls:tone(grossTotal)?'num-'+tone(grossTotal):''},pct(d.mdd),pct(exposure,1),{text:'0.00%',cls:'muted-cell'}]},
-   {cells:['常规滑点与佣金（0.10%）',{text:signedPct(grossTotal-d.trades*0.10),cls:tone(grossTotal-d.trades*0.10)?'num-'+tone(grossTotal-d.trades*0.10):''},'—',pct(exposure,1),{text:'-'+pct(d.trades*0.10),cls:'muted-cell'}]},
-   {cells:['高冲击压力测试（0.25%）',{text:signedPct(grossTotal-d.trades*0.25),cls:tone(grossTotal-d.trades*0.25)?'num-'+tone(grossTotal-d.trades*0.25):''},'—',pct(exposure,1),{text:'-'+pct(d.trades*0.25),cls:'muted-cell'}]},
-   {cells:['买入持有基准（全程满仓）',{text:signedPct(d.hold),cls:tone(d.hold)?'num-'+tone(d.hold):''},{text:pct(holdMdd),cls:holdMdd<-0.005?'num-down':''},'100.0%',{text:'一次性建仓',cls:'muted-cell'}]}
+   {cells:['买入持有基准（0% 费率，一次性建仓）',{text:signedPct(d.hold),cls:tone(d.hold)?'num-'+tone(d.hold):''},{text:pct(holdMdd),cls:holdMdd<-0.005?'num-down':''},'100.0%',{text:'不扣费基准',cls:'muted-cell'}]}
   ];
-  table(dGrid,'策略对照与交易成本敏感性',['情景','累计收益','最大回撤','在市率','估算摩擦'],costRows,{sub:'评估调仓频率下的真实费率损耗'});
+  table(dGrid,'策略对照与交易成本敏感性',['情景','累计收益','最大回撤','在市率','较无摩擦损耗'],costRows,{sub:'各费率均由 bt 引擎基于建仓前初始资产独立重算，与切换顶部费率完全一致'});
 
   if(events.length){
    const evRows=events.map((ev,idx)=>{
@@ -1415,11 +1503,15 @@ function show(r){
   if(seen.has(k))return false;seen.add(k);return true;
  });
  $('#refs').replaceChildren(
-  ...uniqueSources.map(s=>link(
-   s.name+' · '+s.label+' · '+new Date(s.at).toLocaleString('zh-CN',{hour12:false})+(s.stale?' · 过期缓存':''),
-   s.url,
-   'source-chip'+(s.stale?' stale':'')
-  ))
+  ...uniqueSources.map(s=>{
+   const a=link(
+    s.name+' · '+s.label+' · '+new Date(s.at).toLocaleString('zh-CN',{hour12:false})+(s.note?' · '+s.note:'')+(s.stale?' · 过期缓存':''),
+    s.url,
+    'source-chip'+(s.stale?' stale':'')
+   );
+   if(s.note)a.title='许可与限制：'+s.note;
+   return a;
+  })
  );
 }
 
@@ -1438,6 +1530,12 @@ async function run(force=false){
  $('#goHomeLink').href=homeHref;
  const current=new URL(location.href);current.searchParams.set('symbol',symbol);current.hash=tab;history.replaceState(null,'',current);
  for(const b of $('#modules').children)b.setAttribute('aria-pressed',String(b.dataset.tab===tab));
+
+ if(isPortfolio&&portfolioSymbols().length<2){
+  const cnt=portfolioSymbols().length;
+  clearWorkspaceForMessage('当前仅选了 '+cnt+' 只股票，请在右侧搜索框再添加至少 '+(2-cnt)+' 只即可自动计算组合风险。');
+  return;
+ }
 
  const key=cacheKey();
  if(!force&&cache.has(key)){

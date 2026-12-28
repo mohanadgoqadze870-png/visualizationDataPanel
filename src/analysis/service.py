@@ -144,14 +144,23 @@ def analyze(cache, cfg, params):
                 warnings.append(f"已跳过 {s}（{exc}）")
         if len(valid_series) < 2:
             raise Unavailable("有效行情标的不足 2 只，无法计算组合风险")
-        # Drop shortest outlier series if intersection drops below 21 trading days
+        # Drop misaligned outlier series by index if common trading days < 21
         while len(valid_series) > 2:
-            panel = pd.concat(valid_series, axis=1).dropna()
-            if len(panel) >= 21:
+            if len(pd.concat(valid_series, axis=1).dropna()) >= 21:
                 break
-            shortest = min(valid_series, key=len)
-            warnings.append(f"已剔除 {shortest.name}（与其他标的共同交易日不足 21 天）")
-            valid_series.remove(shortest)
+            drop_idx = max(
+                range(len(valid_series)),
+                key=lambda i: (
+                    len(
+                        pd.concat(
+                            [s for j, s in enumerate(valid_series) if j != i], axis=1
+                        ).dropna()
+                    ),
+                    -len(valid_series[i]),
+                ),
+            )
+            dropped = valid_series.pop(drop_idx)
+            warnings.append(f"已剔除 {dropped.name}（与其他标的共同交易日不足 21 天）")
         panel = pd.concat(valid_series, axis=1)
         result = portfolio.risk(panel, params.get("method", "risk"))
     else:

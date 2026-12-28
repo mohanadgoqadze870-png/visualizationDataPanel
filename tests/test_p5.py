@@ -225,3 +225,244 @@ def test_http_server_security_and_p4_endpoints(tmp_path, monkeypatch):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_backtest_entry_fee_and_exact_cost_scenarios():
+    from src.analysis import backtest
+
+    idx = pd.bdate_range("2026-10-01", periods=50)
+    prices = pd.Series(np.linspace(100.0, 150.0, 50), index=idx)
+
+    r0 = backtest.simulate(prices, 5, 15, fee_bps=0.0)
+    r10 = backtest.simulate(prices, 5, 15, fee_bps=10.0)
+    r25 = backtest.simulate(prices, 5, 15, fee_bps=25.0)
+
+    # First-day entry commission must NOT be cancelled out by day-0 NAV denominator
+    assert r0["trades"] == 1
+    assert r0["total"] > r10["total"] > r25["total"]
+    assert r10["strategy"][0] < 100.0 and r25["strategy"][0] < r10["strategy"][0]
+
+    # Cost scenarios table must exactly match re-running with each fee rate
+    by_fee = {sc["feeBps"]: sc for sc in r10["costScenarios"]}
+    assert by_fee[0.0]["total"] == pytest.approx(r0["total"], abs=1e-3)
+    assert by_fee[0.0]["mdd"] == pytest.approx(r0["mdd"], abs=1e-3)
+    assert by_fee[10.0]["total"] == pytest.approx(r10["total"], abs=1e-3)
+    assert by_fee[10.0]["mdd"] == pytest.approx(r10["mdd"], abs=1e-3)
+    assert by_fee[25.0]["total"] == pytest.approx(r25["total"], abs=1e-3)
+    assert by_fee[25.0]["mdd"] == pytest.approx(r25["mdd"], abs=1e-3)
+
+
+def test_form4_and_insiders_90d_window_and_multi_filing(tmp_path):
+    from datetime import date
+    from src.config import save_credentials
+    from src.providers.edgar import Edgar
+
+    as_of = date(2026, 12, 28)
+
+    # 1. Finviz insiders must strictly exclude trades older than 90 days (e.g. Feb 18 '26 Buy)
+    finviz_html = """<html><table class="snapshot-table2"></table><table>
+    <tr class="fv-insider-row"><td>Old Buyer</td><td>Director</td><td>Feb 18 '26</td><td>Buy</td><td>$400</td><td>100</td><td>$40,000</td><td>100</td><td><a href="https://www.sec.gov/Archives/edgar/data/789019/1/xslF345X05/a.xml">Feb 19</a></td></tr>
+    <tr class="fv-insider-row"><td>Recent Seller 1</td><td>EVP</td><td>Nov 10 '26</td><td>Sale</td><td>$450</td><td>200</td><td>$90,000</td><td>500</td><td><a href="https://www.sec.gov/Archives/edgar/data/789019/2/xslF345X05/b.xml">Nov 11</a></td></tr>
+    <tr class="fv-insider-row"><td>Recent Seller 2</td><td>CFO</td><td>Oct 13 '26</td><td>Sale</td><td>$440</td><td>300</td><td>$132,000</td><td>400</td><td><a href="https://www.sec.gov/Archives/edgar/data/789019/3/xslF345X05/c.xml">Oct 14</a></td></tr>
+    <tr class="fv-insider-row"><td>Proposed One</td><td>CEO</td><td>Dec 10 '26</td><td>Proposed Sale</td><td>$460</td><td>500</td><td>$230,000</td><td>1000</td><td><a href="https://www.sec.gov/Archives/edgar/data/789019/4/xslF345X05/d.xml">Dec 11</a></td></tr>
+    </table></html>"""
+    cfg = load(tmp_path)
+    cache = Cache(tmp_path / "c1.sqlite3", httpx.MockTransport(lambda req: httpx.Response(200, text=finviz_html)))
+    df, _ = Market(cfg, cache, "MSFT").insiders(days=90, as_of=as_of)
+    assert len(df) == 2
+    assert set(df["日期"]) == {"2026-11-10", "2026-10-13"}
+    assert df.attrs["excluded_old"] == 1 and df.attrs["coverage"] == "excerpt"
+
+    # Verified empty when all records are outside 90 days (must NOT raise Unavailable)
+    old_only_html = """<html><table class="snapshot-table2"></table><table>
+    <tr class="fv-insider-row"><td>Old Buyer</td><td>Director</td><td>Feb 18 '26</td><td>Buy</td><td>$400</td><td>100</td><td>$40,000</td><td>100</td><td><a href="https://www.sec.gov/Archives/edgar/data/789019/1/xslF345X05/a.xml">Feb 19</a></td></tr>
+    </table></html>"""
+    cache2 = Cache(tmp_path / "c2.sqlite3", httpx.MockTransport(lambda req: httpx.Response(200, text=old_only_html)))
+    df_empty, _ = Market(cfg, cache2, "MSFT").insiders(days=90, as_of=as_of)
+    assert df_empty.empty and df_empty.attrs["excluded_old"] == 1
+
+    # 2. SEC Edgar.form4() must aggregate ALL filings in the 90-day window and skip older filings
+    save_credentials({"SEC_USER_AGENT": "Test App test@example.org"}, root=tmp_path)
+    cfg = load(tmp_path)
+    with database(cfg.db):
+        pass
+
+    def sec_handler(req):
+        u = str(req.url)
+        if "CIK0000320193.json" in u:
+            return httpx.Response(
+                200,
+                json={
+                    "filings": {
+                        "recent": {
+                            "form": ["4", "4", "4"],
+                            "primaryDocument": ["f1.xml", "f2.xml", "old.xml"],
+                            "accessionNumber": ["0001-01", "0001-02", "0001-03"],
+                            "reportDate": ["2026-12-10", "2026-11-05", "2026-02-18"],
+                            "filingDate": ["2026-12-11", "2026-11-06", "2026-02-19"],
+                        }
+                    }
+                },
+            )
+        if u.endswith("f1.xml"):
+            return httpx.Response(
+                200,
+                text='<ownershipDocument><reportingOwner><reportingOwnerId><rptOwnerCik>1</rptOwnerCik><rptOwnerName>Alice</rptOwnerName></reportingOwnerId><reportingOwnerRelationship><officerTitle>CEO</officerTitle></reportingOwnerRelationship></reportingOwner><nonDerivativeTransaction><transactionDate><value>2026-12-10</value></transactionDate><transactionCoding><transactionCode>S</transactionCode></transactionCoding><transactionAmounts><transactionShares><value>100</value></transactionShares><transactionPricePerShare><value>200</value></transactionPricePerShare></transactionAmounts></nonDerivativeTransaction></ownershipDocument>',
+            )
+        if u.endswith("f2.xml"):
+            return httpx.Response(
+                200,
+                text='<ownershipDocument><reportingOwner><reportingOwnerId><rptOwnerCik>2</rptOwnerCik><rptOwnerName>Bob</rptOwnerName></reportingOwnerId><reportingOwnerRelationship><isDirector>1</isDirector></reportingOwnerRelationship></reportingOwner><nonDerivativeTransaction><transactionDate><value>2026-11-05</value></transactionDate><transactionCoding><transactionCode>P</transactionCode></transactionCoding><transactionAmounts><transactionShares><value>50</value></transactionShares><transactionPricePerShare><value>190</value></transactionPricePerShare></transactionAmounts></nonDerivativeTransaction></ownershipDocument>',
+            )
+        pytest.fail(f"should not fetch old Form 4 outside 90d window: {u}")
+
+    sec_cache = Cache(tmp_path / "sec.sqlite3", httpx.MockTransport(sec_handler))
+    df_sec, _ = Edgar(cfg, sec_cache, "AAPL").form4(days=90, as_of=as_of)
+    assert len(df_sec) == 2
+    assert df_sec["日期"].tolist() == ["2026-12-10", "2026-11-05"]
+    assert set(df_sec["姓名"]) == {"Alice", "Bob"}
+    assert df_sec.attrs["coverage"] == "sec_official" and df_sec.attrs["filings_checked"] == 2
+
+
+def test_diff_13f_missing_shares_not_classified_as_exit():
+    from src.providers.edgar import diff_13f
+
+    prev = [
+        {"公司": "TEST CORP", "CUSIP": "123456789", "数量": "100", "申报市值（美元）": "10000", "期权": None},
+    ]
+    curr_missing = [
+        {"公司": "TEST CORP", "CUSIP": "123456789", "数量": None, "申报市值（美元）": "10000", "期权": None},
+    ]
+    out = diff_13f(curr_missing, prev)
+    assert len(out) == 1
+    assert out[0]["变动类型"] == "数据缺失"
+    assert out[0]["本期股数"] is None
+    assert out[0]["股数变动"] is None
+    assert out[0]["变动比例(%)"] is None
+
+
+@pytest.mark.parametrize("misaligned_pos", [0, 1, 2])
+def test_portfolio_overlap_drop_does_not_crash_in_any_position(tmp_path, monkeypatch, misaligned_pos):
+    cfg = load(tmp_path)
+    cache = Cache(tmp_path / "cache.sqlite3")
+    meta = SourceMeta("Yahoo Finance", datetime(2026, 12, 28, tzinfo=UTC), "https://example.org", "test", False)
+    rng = np.random.default_rng(42)
+
+    dates_main = pd.bdate_range("2026-09-01", periods=40).strftime("%Y-%m-%d").tolist()
+    # 21-day series with only 5 days overlapping dates_main
+    dates_odd = pd.bdate_range("2026-08-10", periods=21).strftime("%Y-%m-%d").tolist()
+
+    order = ["AAA", "BBB"]
+    order.insert(misaligned_pos, "ODD")
+
+    def fake_prices(self):
+        d = dates_odd if self.symbol == "ODD" else dates_main
+        vals = (100 * (1 + rng.normal(0, 0.015, len(d))).cumprod()).tolist()
+        return pd.DataFrame({"日期": d, "收盘": vals, "复权收盘": vals}), meta
+
+    monkeypatch.setattr("src.providers.market.Market.prices", fake_prices)
+    res = analyze(cache, cfg, {"module": "portfolio", "symbols": ",".join(order), "method": "equal"})
+    assert res["data"]["symbols"] == ["AAA", "BBB"]
+    assert any("ODD" in w for w in res["warnings"])
+
+
+def test_parquet_incremental_merge_preserves_history(tmp_path):
+    cfg = load(tmp_path)
+    d1 = pd.bdate_range("2026-08-01", periods=25)
+    d2 = pd.bdate_range("2026-08-20", periods=25)
+
+    def make_yahoo_payload(dates):
+        return {
+            "chart": {
+                "result": [
+                    {
+                        "timestamp": [int(pd.Timestamp(d, tz="UTC").timestamp()) for d in dates],
+                        "indicators": {
+                            "quote": [
+                                {
+                                    "open": [100.0] * len(dates),
+                                    "high": [105.0] * len(dates),
+                                    "low": [95.0] * len(dates),
+                                    "close": [102.0] * len(dates),
+                                    "volume": [1000] * len(dates),
+                                }
+                            ],
+                            "adjclose": [{"adjclose": [102.0] * len(dates)}],
+                        },
+                    }
+                ]
+            }
+        }
+
+    c1 = Cache(tmp_path / "m1.sqlite3", httpx.MockTransport(lambda req: httpx.Response(200, json=make_yahoo_payload(d1))))
+    df1, _ = Market(cfg, c1, "NVDA").prices()
+    assert len(df1) == 25
+
+    c2 = Cache(tmp_path / "m2.sqlite3", httpx.MockTransport(lambda req: httpx.Response(200, json=make_yahoo_payload(d2))))
+    df2, _ = Market(cfg, c2, "NVDA").prices()
+    expected_total = len(set(d1.strftime("%Y-%m-%d")) | set(d2.strftime("%Y-%m-%d")))
+    assert len(df2) == expected_total and expected_total > 25
+
+
+def test_llm_summary_truncation_preserves_sources(tmp_path):
+    from src.analysis import llm_summary
+    from src.config import save_credentials
+
+    save_credentials({"OLLAMA_API_KEY": "dummy_key"}, root=tmp_path)
+    cfg = load(tmp_path)
+    tail = "\n## 六、数据来源与时效标注（SourceMeta）\n| 来源 | 标的 |\n|---|---|\n| SEC EDGAR | NVDA |\n"
+    long_md = "# 日报\n" + ("数据行 NVDA $140\n" * 1200) + tail
+    captured = {}
+
+    def handler(req):
+        captured["body"] = json.loads(req.content.decode())
+        return httpx.Response(200, json={"choices": [{"message": {"content": "摘要OK"}}]})
+
+    res = llm_summary.summarize(long_md, cfg, transport=httpx.MockTransport(handler))
+    assert res.status == "ok"
+    sent_text = captured["body"]["messages"][1]["content"]
+    assert "SEC EDGAR" in sent_text and "数据来源与时效标注" in sent_text
+
+
+def test_report_excludes_old_insider_buy_from_signals(tmp_path, monkeypatch):
+    from datetime import date
+    from src.analysis import report
+    from src.storage.watchlist import save_watchlist
+
+    cfg = load(tmp_path)
+    save_watchlist(["MSFT"], tmp_path)
+    cache = Cache(tmp_path / "cache.sqlite3")
+    meta = SourceMeta("Fixture", datetime(2026, 12, 28, tzinfo=UTC), "https://example.org", "测试许可", False)
+    dates = pd.bdate_range("2026-10-01", periods=30).strftime("%Y-%m-%d").tolist()
+
+    monkeypatch.setattr(
+        "src.providers.market.Market.prices",
+        lambda self: (pd.DataFrame({"日期": dates, "收盘": [400.0 + i for i in range(30)], "复权收盘": [400.0 + i for i in range(30)]}), meta),
+    )
+    monkeypatch.setattr(
+        "src.analysis.peers.statistics",
+        lambda m: ({"symbol": m.symbol, "pe": 30.0, "forward": 25.0, "ps": 12.0, "roe": 35.0, "margin": 35.0, "change": 5.0, "fcf": 10.0, "eps": 12.0}, meta),
+    )
+    monkeypatch.setattr(
+        "src.providers.market.Market.news",
+        lambda self: (pd.DataFrame({"新闻标题": ["Steady cloud growth reported."], "原文": ["https://example.org/n"]}), meta),
+    )
+    monkeypatch.setattr(
+        "src.providers.market.Market.insiders",
+        lambda self, **kw: (
+            pd.DataFrame(
+                [
+                    {"日期": "2026-02-18", "姓名": "Old Buyer", "交易": "Buy", "股数": "100", "每股美元": "$400", "身份": "Director"},
+                    {"日期": "2026-11-10", "姓名": "Recent Seller", "交易": "Sale", "股数": "200", "每股美元": "$450", "身份": "EVP"},
+                ]
+            ),
+            meta,
+        ),
+    )
+    monkeypatch.setattr("src.providers.market.Market.holders", lambda self: (_ for _ in ()).throw(Unavailable("no 13f")))
+    monkeypatch.setattr("src.analysis.macro.series_data", lambda m, k: (_ for _ in ()).throw(Unavailable("no macro")))
+
+    res = report.generate_watchlist_report(cache, cfg, report_date=date(2026, 12, 28), include_ai=False)
+    assert "内部人主动买入" not in res.markdown
+    assert "0买 / 1卖" in res.markdown
+    assert "2026-02-18" not in res.markdown

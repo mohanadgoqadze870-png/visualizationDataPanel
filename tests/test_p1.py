@@ -1,6 +1,7 @@
 import json
 import os
 import sqlite3
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
@@ -98,6 +99,8 @@ def test_fred_missing_and_expiry(tmp_path):
 
 def test_sec_xml(tmp_path):
     save_credentials({"SEC_USER_AGENT": "Test App test@example.org"}, root=tmp_path)
+    tx_day = (datetime.now(UTC).date() - timedelta(days=5)).isoformat()
+    file_day = (datetime.now(UTC).date() - timedelta(days=3)).isoformat()
 
     def handler(req):
         assert req.headers["User-Agent"] == "Test App test@example.org"
@@ -113,8 +116,8 @@ def test_sec_xml(tmp_path):
                                 "primary_doc.xml",
                             ],
                             "accessionNumber": ["001-001", "002-002"],
-                            "reportDate": ["2025-01-01", "2025-03-31"],
-                            "filingDate": ["2025-01-03", "2025-05-10"],
+                            "reportDate": [tx_day, "2025-03-31"],
+                            "filingDate": [file_day, "2025-05-10"],
                         }
                     }
                 },
@@ -126,8 +129,8 @@ def test_sec_xml(tmp_path):
         if req.url.path.endswith("test.xml"):
             return httpx.Response(
                 200,
-                text="""<ownershipDocument><reportingOwnerId><rptOwnerCik>123</rptOwnerCik></reportingOwnerId>
-              <nonDerivativeTransaction><transactionDate><value>2025-01-01</value></transactionDate>
+                text=f"""<ownershipDocument><reportingOwnerId><rptOwnerCik>123</rptOwnerCik></reportingOwnerId>
+              <nonDerivativeTransaction><transactionDate><value>{tx_day}</value></transactionDate>
               <transactionCoding><transactionCode>S</transactionCode></transactionCoding>
               <transactionAmounts><transactionShares><value>34</value></transactionShares></transactionAmounts>
               </nonDerivativeTransaction></ownershipDocument>""",

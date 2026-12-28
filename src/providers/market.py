@@ -10,12 +10,36 @@ from bs4 import BeautifulSoup
 from src.storage.cache import Unavailable
 
 
-def result(packet, rows, warning=""):
+def parse_trade_date(raw, as_of=None):
+    """Parse SEC YYYY-MM-DD or Finviz 'Dec 16 '26' / 'Oct 13' dates into a date object."""
+    if not raw:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    ref = as_of or datetime.now(UTC).date()
+    for fmt in ("%Y-%m-%d", "%b %d '%y", "%b %d, %Y", "%b %d %Y", "%Y/%m/%d"):
+        try:
+            return datetime.strptime(text, fmt).date()
+        except ValueError:
+            continue
+    try:
+        d = datetime.strptime(f"{text} {ref.year}", "%b %d %Y").date()
+        if d > ref + timedelta(days=1):
+            d = d.replace(year=ref.year - 1)
+        return d
+    except ValueError:
+        return None
+
+
+def result(packet, rows, warning="", *, allow_empty=False, columns=None, extra_attrs=None):
     _, meta, state, error = packet
-    if not rows:
+    if not rows and not allow_empty:
         raise Unavailable("来源未返回可识别的记录")
-    df = pd.DataFrame(rows)
+    df = pd.DataFrame(rows, columns=columns) if (not rows and columns) else pd.DataFrame(rows)
     df.attrs.update(state=state, warning=" · ".join(filter(None, [warning, error])))
+    if extra_attrs:
+        df.attrs.update(extra_attrs)
     return df, meta
 
 
@@ -125,10 +149,25 @@ class Market:
             )
         folder = self.cfg.root / "data/parquet"
         folder.mkdir(parents=True, exist_ok=True)
+        target = folder / f"{self.symbol}.parquet"
+        merged = df
+        if target.is_file():
+            try:
+                old = pd.read_parquet(target)
+                if "日期" in old.columns and not old.empty:
+                    attrs = dict(df.attrs)
+                    common_cols = [c for c in df.columns if c in old.columns]
+                    combined = pd.concat([df[common_cols], old[common_cols]], ignore_index=True)
+                    combined = combined.drop_duplicates(subset=["日期"], keep="first")
+                    combined = combined.sort_values("日期", ascending=False).reset_index(drop=True)
+                    combined.attrs.update(attrs)
+                    merged = combined
+            except Exception:
+                merged = df
         tmp = folder / str(uuid4())
-        df.to_parquet(tmp, index=False)
-        tmp.replace(folder / f"{self.symbol}.parquet")
-        return df, meta
+        merged.to_parquet(tmp, index=False)
+        tmp.replace(target)
+        return merged, meta
 
     def financials(self):
         packet = self.stock("financials")
@@ -217,9 +256,14 @@ class Market:
             )
         return result(packet, rows)
 
-    def insiders(self):
+    def insiders(self, days=90, as_of=None):
         packet = self.finviz()
+        ref = as_of or datetime.now(UTC).date()
+        cutoff = ref - timedelta(days=days)
         rows = []
+        seen = set()
+        raw_count = 0
+        excluded_old = 0
         for tr in html(packet).select("tr.fv-insider-row"):
             t = [x.get_text(" ", strip=True) for x in tr.select("td")]
             if len(t) < 9:
@@ -227,18 +271,49 @@ class Market:
             a = tr.select_one('a[href*="sec.gov/Archives/"]')
             if not a or "xslF345" not in a["href"] or "Proposed" in t[3]:
                 continue
+            raw_count += 1
+            dt = parse_trade_date(t[2], as_of=ref)
+            if dt is None or dt < cutoff or dt > ref:
+                excluded_old += 1
+                continue
+            iso_dt = dt.isoformat()
+            href = a["href"].replace("http:", "https:")
+            dedup_key = (iso_dt, t[0], t[3], t[5], t[4], href)
+            if dedup_key in seen:
+                continue
+            seen.add(dedup_key)
             rows.append(
                 {
-                    "日期": t[2],
+                    "日期": iso_dt,
                     "姓名": t[0],
                     "交易": t[3],
                     "股数": t[5],
                     "每股美元": t[4],
                     "身份": t[1],
-                    "申报": a["href"].replace("http:", "https:"),
+                    "申报": href,
                 }
             )
-        return result(packet, rows, "Form 4 摘录，排除拟售公告。仅涵盖页面列出的记录。")
+        rows.sort(key=lambda r: r["日期"], reverse=True)
+        note = (
+            f"近 {days} 天（{cutoff.isoformat()} 至 {ref.isoformat()}）Finviz Form 4 摘录（排除拟售公告"
+            + (f"，已剔除 {excluded_old} 条超期记录" if excluded_old else "")
+            + "；非全量，完整官方申报请配置 SEC 联系信息）。"
+        )
+        return result(
+            packet,
+            rows,
+            note,
+            allow_empty=True,
+            columns=["日期", "姓名", "交易", "股数", "每股美元", "身份", "申报"],
+            extra_attrs={
+                "window_days": days,
+                "window_start": cutoff.isoformat(),
+                "window_end": ref.isoformat(),
+                "coverage": "excerpt",
+                "raw_count": raw_count,
+                "excluded_old": excluded_old,
+            },
+        )
 
     def resolve_cusip(self):
         known = {"NVDA": "67066G104", "AAPL": "037833100"}

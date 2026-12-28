@@ -7,7 +7,8 @@ import pandas as pd
 
 from src.analysis import llm_summary, macro, peers, portfolio, sentiment, valuation
 from src.config import ROOT
-from src.providers.market import Market
+from src.providers.edgar import Edgar
+from src.providers.market import Market, parse_trade_date
 from src.storage.cache import Unavailable
 from src.storage.watchlist import load_watchlist
 
@@ -70,8 +71,10 @@ def _add_source(sources, warnings, meta, label):
         warnings.append(f"{label} 使用过期缓存")
 
 
-def _collect_symbol(cache, cfg, symbol, sources, warnings):
+def _collect_symbol(cache, cfg, symbol, sources, warnings, *, as_of=None):
     market = Market(cfg, cache, symbol)
+    edgar = Edgar(cfg, cache, symbol)
+    ref_day = as_of or datetime.now(UTC).date()
     item = {"symbol": symbol, "errors": []}
 
     # 1. Prices & trend context
@@ -143,18 +146,57 @@ def _collect_symbol(cache, cfg, symbol, sources, warnings):
     except Exception as exc:
         item["errors"].append(f"新闻情绪缺失：{exc}")
 
-    # 4. Insiders (Form 4)
+    # 4. Insiders (Form 4, strictly within trailing 90 days)
     try:
-        ins_df, meta = market.insiders()
+        use_sec = bool(cfg.credentials.get("SEC_USER_AGENT"))
+        ins_df = None
+        meta = None
+        if use_sec:
+            try:
+                ins_df, meta = edgar.form4(days=90, as_of=ref_day)
+            except Exception as sec_exc:
+                warnings.append(f"{symbol} SEC Form 4 暂不可用，降级为 Finviz 摘录：{sec_exc}")
+        if ins_df is None:
+            try:
+                ins_df, meta = market.insiders(days=90, as_of=ref_day)
+            except TypeError:
+                ins_df, meta = market.insiders()
         _add_source(sources, warnings, meta, f"{symbol} Form 4 高管交易")
-        records = ins_df.to_dict("records")
-        buys = [r for r in records if re.search(r"buy|purchase", str(r.get("交易", "")), re.I)]
-        sells = [r for r in records if re.search(r"sale|sell", str(r.get("交易", "")), re.I)]
+        from datetime import timedelta
+
+        cutoff = ref_day - timedelta(days=90)
+        raw_records = ins_df.to_dict("records")
+        records = []
+        for r in raw_records:
+            dt = parse_trade_date(r.get("日期"), as_of=ref_day)
+            if dt is None or dt < cutoff or dt > ref_day:
+                continue
+            rec = dict(r)
+            rec["日期"] = dt.isoformat()
+            records.append(rec)
+        buys = [
+            r
+            for r in records
+            if re.search(r"buy|purchase", str(r.get("交易", "")), re.I)
+            or str(r.get("代码", "")).upper() == "P"
+        ]
+        sells = [
+            r
+            for r in records
+            if re.search(r"sale|sell", str(r.get("交易", "")), re.I)
+            or str(r.get("代码", "")).upper() == "S"
+        ]
+        coverage = ins_df.attrs.get(
+            "coverage", "sec_official" if (use_sec and meta.source == "SEC EDGAR") else "excerpt"
+        )
         item["insiders"] = {
             "total": len(records),
             "buys": len(buys),
             "sells": len(sells),
             "latest": records[:3],
+            "coverage": coverage,
+            "window_start": ins_df.attrs.get("window_start", cutoff.isoformat()),
+            "window_end": ins_df.attrs.get("window_end", ref_day.isoformat()),
         }
     except Exception as exc:
         item["errors"].append(f"高管交易缺失：{exc}")
@@ -217,8 +259,9 @@ def _build_signals(items, macro_series, port_summary):
             )
         ins = it.get("insiders")
         if ins and ins["buys"] > 0:
+            cov_lbl = "SEC 官方申报" if ins.get("coverage") == "sec_official" else "Finviz 近 90 日摘录"
             signals.append(
-                f"**内部人主动买入（{sym}）**：近期 Form 4 监控到 **{ins['buys']} 笔** 公开买入记录（共 {ins['total']} 笔申报），值得结合原文核查。"
+                f"**近 90 天内部人主动买入（{sym}）**：{ins['window_start']} 至 {ins['window_end']}（{cov_lbl}）监控到 **{ins['buys']} 笔** 公开买入记录（共 {ins['total']} 笔申报），值得结合原文核查。"
             )
         sent = it.get("sentiment")
         if sent and abs(sent["net"]) >= 15:
@@ -261,12 +304,13 @@ def generate_watchlist_report(
     ai_transport=None,
 ) -> ReportResult:
     """Generate an editorial-grade daily Chinese watchlist research brief."""
-    day = (report_date or datetime.now(UTC).date()).isoformat()
+    ref_day = report_date or datetime.now(UTC).date()
+    day = ref_day.isoformat()
     tickers = list(symbols) if symbols else load_watchlist(cfg.root)
     sources: list[dict] = []
     warnings: list[str] = []
 
-    items = [_collect_symbol(cache, cfg, sym, sources, warnings) for sym in tickers]
+    items = [_collect_symbol(cache, cfg, sym, sources, warnings, as_of=ref_day) for sym in tickers]
     macro_series = _collect_macro(cache, cfg, sources, warnings)
 
     # Portfolio summary across available price series (gracefully skip short/flat outliers)
@@ -286,9 +330,19 @@ def generate_watchlist_report(
     while len(price_cols) > 2:
         if len(pd.concat(price_cols, axis=1).dropna()) >= 21:
             break
-        shortest = min(price_cols, key=len)
-        warnings.append(f"组合风险已剔除 {shortest.name}（共同交易日不足 21 天）")
-        price_cols.remove(shortest)
+        drop_idx = max(
+            range(len(price_cols)),
+            key=lambda i: (
+                len(
+                    pd.concat(
+                        [s for j, s in enumerate(price_cols) if j != i], axis=1
+                    ).dropna()
+                ),
+                -len(price_cols[i]),
+            ),
+        )
+        dropped = price_cols.pop(drop_idx)
+        warnings.append(f"组合风险已剔除 {dropped.name}（共同交易日不足 21 天）")
     if len(price_cols) >= 2:
         try:
             panel = pd.concat(price_cols, axis=1)
@@ -333,7 +387,12 @@ def generate_watchlist_report(
             else "—"
         )
         sent_txt = _signed(sent["net"], "%", 1) if sent else "—"
-        ins_txt = f"{ins['buys']}买 / {ins['sells']}卖" if ins else "—"
+        if ins is None:
+            ins_txt = "—"
+        elif ins["total"] == 0:
+            ins_txt = "近90日无交易"
+        else:
+            ins_txt = f"{ins['buys']}买 / {ins['sells']}卖"
         ma_short = "多头" if "偏多" in (it.get("ma_state") or "") else ("偏弱" if it.get("ma_state") else "—")
         body_lines.append(
             f"| **{it['symbol']}** | {_money(it.get('close'))} | {_signed(it.get('day_chg'))} | "
@@ -381,15 +440,22 @@ def generate_watchlist_report(
         else:
             body_lines.append("| **新闻情绪 (FinBERT)** | 数据缺失 |")
 
-        if ins:
-            latest_txt = "；".join(
-                f"{r.get('日期', '—')} {r.get('姓名', '—')}({r.get('交易', '—')} {r.get('股数', '—')}股@{r.get('每股美元', '—')})"
-                for r in ins["latest"][:2]
-            )
-            body_lines.append(
-                f"| **高管交易 (Form 4)** | 近期共 {ins['total']} 笔（买入 **{ins['buys']}** / 卖出 **{ins['sells']}**，滞后 ≤2 交易日，注意区分 10b5-1 常规减持）；"
-                f"最近：{latest_txt} |"
-            )
+        if ins is not None:
+            cov_txt = "SEC 官方" if ins.get("coverage") == "sec_official" else "Finviz 摘录"
+            win_txt = f"{ins['window_start']} 至 {ins['window_end']}"
+            if ins["total"] == 0:
+                body_lines.append(
+                    f"| **高管交易 (Form 4)** | 近 90 天（{win_txt}，{cov_txt}）未检索到已成交非衍生品买卖申报 |"
+                )
+            else:
+                latest_txt = "；".join(
+                    f"{r.get('日期', '—')} {r.get('姓名', '—')}({r.get('交易', '—')} {r.get('股数', '—')}股@{r.get('每股美元', '—')})"
+                    for r in ins["latest"][:2]
+                )
+                body_lines.append(
+                    f"| **高管交易 (Form 4)** | 近 90 天（{win_txt}，{cov_txt}）共 {ins['total']} 笔（买入 **{ins['buys']}** / 卖出 **{ins['sells']}**，滞后 ≤2 交易日，注意区分 10b5-1 常规减持）；"
+                    f"最近：{latest_txt} |"
+                )
         else:
             body_lines.append("| **高管交易 (Form 4)** | 数据缺失 |")
 

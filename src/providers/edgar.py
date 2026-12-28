@@ -1,11 +1,23 @@
 import json
 import re
+from datetime import UTC, datetime, timedelta
 
 from defusedxml.ElementTree import fromstring
 
-from src.providers.market import Market, result
+from src.providers.market import Market, parse_trade_date, result
 from src.storage.cache import Unavailable
 from src.storage.db import save_sec
+
+FORM4_CODE_LABELS = {
+    "P": "Buy (P)",
+    "S": "Sale (S)",
+    "M": "Option Exercise (M)",
+    "G": "Gift (G)",
+    "A": "Award (A)",
+    "F": "Tax Withholding (F)",
+    "C": "Conversion (C)",
+    "J": "Other (J)",
+}
 
 
 def root_xml(body):
@@ -15,21 +27,62 @@ def root_xml(body):
     return root
 
 
-def form4_rows(body):
+def _owner_role(owner_node):
+    rel = owner_node.find("reportingOwnerRelationship")
+    if rel is None:
+        return "—"
+    title = (rel.findtext("officerTitle") or "").strip()
+    if title:
+        return title
+    roles = []
+    if (rel.findtext("isDirector") or "").strip().lower() in ("1", "true"):
+        roles.append("Director")
+    if (rel.findtext("isOfficer") or "").strip().lower() in ("1", "true"):
+        roles.append("Officer")
+    if (rel.findtext("isTenPercentOwner") or "").strip().lower() in ("1", "true"):
+        roles.append("10% Owner")
+    return " / ".join(roles) if roles else "—"
+
+
+def form4_rows(body, filing_url=""):
     root = root_xml(body)
-    owners = root.findall(".//reportingOwnerId")
-    return [
-        {
-            "日期": t.findtext("transactionDate/value"),
-            "申报人": o.findtext("rptOwnerName"),
-            "代码": t.findtext("transactionCoding/transactionCode"),
-            "数量": t.findtext("transactionAmounts/transactionShares/value"),
-            "价格": t.findtext("transactionAmounts/transactionPricePerShare/value"),
-            "申报人 CIK": o.findtext("rptOwnerCik"),
-        }
-        for t in root.findall(".//nonDerivativeTransaction")
-        for o in owners
-    ]
+    owner_nodes = root.findall(".//reportingOwner")
+    owners = []
+    if owner_nodes:
+        for node in owner_nodes:
+            oid = node.find("reportingOwnerId")
+            if oid is not None:
+                owners.append((oid, _owner_role(node)))
+    else:
+        for oid in root.findall(".//reportingOwnerId"):
+            owners.append((oid, "—"))
+    rows = []
+    for t in root.findall(".//nonDerivativeTransaction"):
+        tx_date = (t.findtext("transactionDate/value") or "").strip() or None
+        code = (t.findtext("transactionCoding/transactionCode") or "").strip().upper() or None
+        shares = (t.findtext("transactionAmounts/transactionShares/value") or "").strip() or None
+        price = (t.findtext("transactionAmounts/transactionPricePerShare/value") or "").strip() or None
+        tx_label = FORM4_CODE_LABELS.get(code, code or "—")
+        for o, role in owners:
+            name = (o.findtext("rptOwnerName") or "").strip() or None
+            cik = (o.findtext("rptOwnerCik") or "").strip() or None
+            rows.append(
+                {
+                    "日期": tx_date,
+                    "申报人": name,
+                    "姓名": name or "—",
+                    "身份": role,
+                    "代码": code,
+                    "交易": tx_label,
+                    "数量": shares,
+                    "股数": shares if shares is not None else "—",
+                    "价格": price,
+                    "每股美元": f"${price}" if price is not None else "—",
+                    "申报人 CIK": cik,
+                    "申报": filing_url or None,
+                }
+            )
+    return rows
 
 
 def holdings_rows(body):
@@ -46,15 +99,23 @@ def holdings_rows(body):
     ]
 
 
-def _to_float(val):
+def _parse_num(val):
+    if val is None:
+        return None
+    text = str(val).replace(",", "").strip()
+    if not text:
+        return None
     try:
-        return float(str(val).replace(",", "").strip())
-    except (TypeError, ValueError):
-        return 0.0
+        return float(text)
+    except ValueError:
+        return None
 
 
 def diff_13f(current_rows, previous_rows):
-    """Compare two 13F holding snapshots by CUSIP (excluding put/call options)."""
+    """Compare two 13F holding snapshots by CUSIP (excluding put/call options).
+
+    Never treats missing/unparseable share counts as zero or '清仓'.
+    """
 
     def aggregate(rows):
         agg = {}
@@ -66,10 +127,25 @@ def diff_13f(current_rows, previous_rows):
                 continue
             entry = agg.setdefault(
                 cusip,
-                {"公司": row.get("公司") or cusip, "CUSIP": cusip, "股数": 0.0, "市值": 0.0},
+                {
+                    "公司": row.get("公司") or cusip,
+                    "CUSIP": cusip,
+                    "股数": 0.0,
+                    "市值": 0.0,
+                    "missing_shares": False,
+                    "missing_value": False,
+                },
             )
-            entry["股数"] += _to_float(row.get("数量"))
-            entry["市值"] += _to_float(row.get("申报市值（美元）"))
+            sh = _parse_num(row.get("数量"))
+            if sh is None:
+                entry["missing_shares"] = True
+            else:
+                entry["股数"] += sh
+            mv = _parse_num(row.get("申报市值（美元）"))
+            if mv is None:
+                entry["missing_value"] = True
+            else:
+                entry["市值"] += mv
         return agg
 
     curr = aggregate(current_rows)
@@ -78,10 +154,36 @@ def diff_13f(current_rows, previous_rows):
     for cusip in sorted(set(curr) | set(prev)):
         c = curr.get(cusip)
         p = prev.get(cusip)
+        c_missing = bool(c and c["missing_shares"])
+        p_missing = bool(p and p["missing_shares"])
+        c_val = None if (c and c["missing_value"]) else (c["市值"] if c else 0.0)
+        p_val = None if (p and p["missing_value"]) else (p["市值"] if p else 0.0)
+        val_delta = (
+            round(c_val - p_val, 2)
+            if (c_val is not None and p_val is not None)
+            else None
+        )
+
+        if c_missing or p_missing:
+            c_sh = None if (c is None or c_missing) else int(round(c["股数"]))
+            p_sh = None if (p is None or p_missing) else int(round(p["股数"]))
+            changes.append(
+                {
+                    "公司": (c or p)["公司"],
+                    "CUSIP": cusip,
+                    "变动类型": "数据缺失",
+                    "本期股数": c_sh,
+                    "上期股数": p_sh,
+                    "股数变动": None,
+                    "变动比例(%)": None,
+                    "本期市值": round(c_val, 2) if c_val is not None else None,
+                    "市值变动": val_delta,
+                }
+            )
+            continue
+
         c_sh = c["股数"] if c else 0.0
         p_sh = p["股数"] if p else 0.0
-        c_val = c["市值"] if c else 0.0
-        p_val = p["市值"] if p else 0.0
         delta = c_sh - p_sh
         if p is None and c_sh > 0:
             action = "新进"
@@ -104,11 +206,11 @@ def diff_13f(current_rows, previous_rows):
                 "上期股数": int(round(p_sh)),
                 "股数变动": int(round(delta)),
                 "变动比例(%)": pct_chg,
-                "本期市值": round(c_val, 2),
-                "市值变动": round(c_val - p_val, 2),
+                "本期市值": round(c_val, 2) if c_val is not None else None,
+                "市值变动": val_delta,
             }
         )
-    changes.sort(key=lambda r: abs(r["市值变动"]), reverse=True)
+    changes.sort(key=lambda r: abs(r["市值变动"]) if r["市值变动"] is not None else -1.0, reverse=True)
     return changes
 
 
@@ -170,24 +272,92 @@ class Edgar(Market):
             )
         return result(p, rows)
 
-    def form4(self):
+    def form4(self, days=90, as_of=None, max_filings=25):
         cik = self.issuer()
+        ref = as_of or datetime.now(UTC).date()
+        cutoff = ref - timedelta(days=days)
+        filing_cutoff = cutoff - timedelta(days=14)
         index, files = self.recent(cik, ["4"])
-        for f in files[:4]:
+
+        candidates = []
+        for f in files:
+            f_dt = parse_trade_date(f.get("filingDate"), as_of=ref)
+            if f_dt is not None and f_dt < filing_cutoff:
+                continue
+            if f_dt is not None and f_dt > ref + timedelta(days=1):
+                continue
+            candidates.append(f)
+
+        truncated = len(candidates) > max_filings
+        rows = []
+        seen = set()
+        checked = 0
+        last_packet = index
+        for f in candidates[:max_filings]:
             doc = f["primaryDocument"].split("/")[-1]
             if not re.fullmatch(r"[\w.-]+\.xml", doc, re.IGNORECASE):
                 continue
-            p = self.sec(archive(cik, f) + doc, 86400 * 7)
-            rows = form4_rows(p[0])
-            if rows:
-                save_sec(self.cfg.db, p[1], cik, f, rows)
-                return result(
-                    p,
-                    rows,
-                    "最近四份中首份含非衍生品交易的申报。P 买入，S 卖出，其他代码须核对原文。"
-                    + (" 申报索引已过期" if index[1].stale else ""),
+            checked += 1
+            base_url = archive(cik, f)
+            p = self.sec(base_url + doc, 86400 * 7)
+            last_packet = p
+            parsed = form4_rows(p[0], filing_url=base_url + f["primaryDocument"])
+            if parsed:
+                save_sec(self.cfg.db, p[1], cik, f, parsed)
+            for row in parsed:
+                tx_dt = parse_trade_date(row.get("日期"), as_of=ref)
+                if tx_dt is None or tx_dt < cutoff or tx_dt > ref:
+                    continue
+                row["日期"] = tx_dt.isoformat()
+                dedup_key = (
+                    row["日期"],
+                    row.get("申报人 CIK") or row.get("申报人"),
+                    row.get("代码"),
+                    row.get("数量"),
+                    row.get("价格"),
+                    f["accessionNumber"],
                 )
-        raise Unavailable("近期申报未解析到非衍生品交易")
+                if dedup_key in seen:
+                    continue
+                seen.add(dedup_key)
+                rows.append(row)
+
+        rows.sort(key=lambda r: r["日期"], reverse=True)
+        note = (
+            f"SEC EDGAR 近 {days} 天（{cutoff.isoformat()} 至 {ref.isoformat()}）官方 Form 4"
+            f"（核查 {checked} 份申报"
+            + (f"，超出 {max_filings} 份上限已截断" if truncated else "")
+            + "；P 买入，S 卖出，其他代码须核对原文）。"
+            + (" 申报索引已过期" if index[1].stale else "")
+        )
+        return result(
+            last_packet,
+            rows,
+            note,
+            allow_empty=True,
+            columns=[
+                "日期",
+                "申报人",
+                "姓名",
+                "身份",
+                "代码",
+                "交易",
+                "数量",
+                "股数",
+                "价格",
+                "每股美元",
+                "申报人 CIK",
+                "申报",
+            ],
+            extra_attrs={
+                "window_days": days,
+                "window_start": cutoff.isoformat(),
+                "window_end": ref.isoformat(),
+                "coverage": "sec_official",
+                "filings_checked": checked,
+                "truncated": truncated,
+            },
+        )
 
     def _parse_13f_filing(self, cik, f):
         base = archive(cik, f)

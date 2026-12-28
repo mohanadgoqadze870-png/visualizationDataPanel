@@ -37,7 +37,7 @@ uv venv --python 3.12
 uv pip sync requirements.txt
 cp .env.example .env   # 按需填写 API Key（公开数据与回测免 Key 可直接使用）
 ```
-> 注：仓库不含大体积模型权重，`FinBERT` 情绪模型权重（`models/finbert/model.onnx`）会在首次运行情绪分析时自动从 Hugging Face 下载；AI 解读模型 `glm-5.3-flash` 由用户在 `.env` 自行配置 `OLLAMA_API_KEY`。
+> 注：仓库不含大体积模型权重，启动本地服务后会在后台自动预下载 `FinBERT` 情绪模型权重（`models/finbert/model.onnx`，约 106 MB，优先走魔搭 ModelScope 国内源并在网页顶部展示实时下载进度，下载期间不阻塞其余页面使用）；AI 解读模型 `glm-5.3-flash` 由用户在 `.env` 或网页「密钥配置」中自行配置 OpenAI 兼容 API Key。
 
 ### 2. 启动本地 Web 工作台（默认附带后台定时调度）
 双击 `启动P2.command`（或 `启动P1.command`），或在终端运行：

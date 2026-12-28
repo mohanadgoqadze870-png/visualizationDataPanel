@@ -49,8 +49,27 @@ def summarize(
             status="skipped",
             reason="报告正文为空，跳过 AI 摘要",
         )
-    # Keep prompt bounded while preserving all numeric tables and source attributions
-    clipped = context[:14000]
+    # Keep prompt bounded while preserving the trailing SourceMeta section
+    limit = 14000
+    if len(context) <= limit:
+        clipped = context
+    else:
+        marker = "\n## 六、数据来源"
+        idx = context.rfind(marker)
+        if idx == -1:
+            idx = context.rfind("数据来源与时效标注")
+            if idx != -1:
+                idx = context.rfind("\n", 0, idx)
+        if idx != -1 and len(context) - idx < limit - 2000:
+            tail = context[idx:]
+            head_budget = limit - len(tail) - 40
+            clipped = (
+                context[:head_budget].rstrip()
+                + "\n\n…（中间部分明细已截断以控制长度）…\n"
+                + tail
+            )
+        else:
+            clipped = context[:limit]
     url = cfg.base_url.rstrip("/") + "/chat/completions"
     payload = {
         "model": model,
