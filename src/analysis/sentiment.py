@@ -16,9 +16,9 @@ DOWNLOAD_LOCK = threading.Lock()
 STATE_LOCK = threading.Lock()
 
 MODEL_FILES = {
-    "config.json": "Xenova/finbert/resolve/main/config.json",
-    "tokenizer.json": "Xenova/finbert/resolve/main/tokenizer.json",
-    "model.onnx": "Xenova/finbert/resolve/main/onnx/model_quantized.onnx",
+    "config.json": "config.json",
+    "tokenizer.json": "tokenizer.json",
+    "model.onnx": "onnx/model_quantized.onnx",
 }
 
 _STATUS = {
@@ -66,17 +66,27 @@ def model_status(path: Path | None = None) -> dict:
         return dict(_STATUS)
 
 
-def _candidate_hosts() -> list[str]:
+def _candidate_sources() -> list[tuple[str, str, bool]]:
+    """Return list of (label, base_url, trust_env) in priority order."""
     custom = (os.environ.get("HF_ENDPOINT") or "").strip().rstrip("/")
-    hosts = [custom] if custom else []
-    for h in ("https://hf-mirror.com", "https://huggingface.co"):
-        if h not in hosts:
-            hosts.append(h)
-    return hosts
+    out = []
+    if custom:
+        out.append(
+            (urlsplit(custom).netloc or custom, f"{custom}/Xenova/finbert/resolve/main", True)
+        )
+    out.extend(
+        [
+            ("modelscope.cn", "https://modelscope.cn/models/Xenova/finbert/resolve/master", False),
+            ("modelscope.cn (proxy)", "https://modelscope.cn/models/Xenova/finbert/resolve/master", True),
+            ("hf-mirror.com", "https://hf-mirror.com/Xenova/finbert/resolve/main", True),
+            ("huggingface.co", "https://huggingface.co/Xenova/finbert/resolve/main", True),
+        ]
+    )
+    return out
 
 
 def ensure_model(path: Path | None = None, *, transport=None) -> Path:
-    """Ensure FinBERT ONNX files exist locally; auto-download with mirror fallback and live progress."""
+    """Ensure FinBERT ONNX files exist locally; auto-download with ModelScope/HF fallback and live progress."""
     folder = Path(path) if path is not None else ROOT / "models" / "finbert"
     track_global = path is None
     with DOWNLOAD_LOCK:
@@ -86,25 +96,35 @@ def ensure_model(path: Path | None = None, *, transport=None) -> Path:
                 _set_status(state="ready", file="", error="")
             return folder
         folder.mkdir(parents=True, exist_ok=True)
-        hosts = ["https://huggingface.co"] if transport is not None else _candidate_hosts()
+        sources = (
+            [("huggingface.co", "https://huggingface.co/Xenova/finbert/resolve/main", True)]
+            if transport is not None
+            else _candidate_sources()
+        )
         timeout = httpx.Timeout(connect=6.0, read=30.0, write=10.0, pool=10.0)
         last_err = "网络连接超时"
-        for host in hosts:
-            host_name = urlsplit(host).netloc or host
+        for label, base_url, trust_env in sources:
             try:
-                with httpx.Client(
-                    follow_redirects=True, timeout=timeout, transport=transport
-                ) as client:
+                client_kwargs = dict(
+                    follow_redirects=True,
+                    timeout=timeout,
+                    headers={"User-Agent": "Mozilla/5.0"},
+                )
+                if transport is not None:
+                    client_kwargs["transport"] = transport
+                else:
+                    client_kwargs["trust_env"] = trust_env
+                with httpx.Client(**client_kwargs) as client:
                     for name in list(missing):
                         if (folder / name).is_file():
                             continue
-                        url = f"{host}/{MODEL_FILES[name]}"
+                        url = f"{base_url}/{MODEL_FILES[name]}"
                         tmp = folder / f"{name}.tmp"
                         if track_global:
                             _set_status(
                                 state="downloading",
                                 file=name,
-                                host=host_name,
+                                host=label,
                                 downloaded=0,
                                 total=0,
                                 error="",
