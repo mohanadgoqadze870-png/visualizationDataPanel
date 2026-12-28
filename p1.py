@@ -183,8 +183,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/analysis":
                 from src.analysis.service import analyze
 
-                with ANALYSIS_LOCK:
-                    result = analyze(self.server.cache, load(), data)
+                result = analyze(self.server.cache, load(), data)
                 json.dumps(result, allow_nan=False)
                 return self.reply(result)
             if self.path == "/analysis/ai":

@@ -88,6 +88,9 @@ class Cache:
                 until, reason = self.errors.get(public, (0, ""))
                 if time.monotonic() < until:
                     raise Unavailable(reason)
+                host_until, host_reason = self.errors.get("host:" + host, (0, ""))
+                if time.monotonic() < host_until:
+                    raise Unavailable(host_reason)
                 for attempt in range(2):
                     time.sleep(max(0, self.next[group] - time.monotonic()))
                     if key == "FMP_API_KEY":
@@ -111,6 +114,11 @@ class Cache:
                         raise Unavailable("网络异常或请求超时") from None
                     if r.status_code == 429:
                         self.next[group] = time.monotonic() + 1
+                        if host == "query1.finance.yahoo.com":
+                            self.errors["host:" + host] = (
+                                time.monotonic() + 60,
+                                "Yahoo 触发限流（60秒冷却中）",
+                            )
                         raise Unavailable("HTTP 429 限流，稍后重试")
                     if r.status_code >= 500 and not attempt:
                         time.sleep(1.5)

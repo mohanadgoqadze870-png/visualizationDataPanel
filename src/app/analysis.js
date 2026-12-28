@@ -654,9 +654,15 @@ function renderMacroSection(sec,d,err){
 // 5 Page Controllers
 // =========================================================================
 
-async function postJson(path,body,token){
- const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Panel':token},body:JSON.stringify(body)});
- return r.json();
+async function postJson(path,body,token,timeoutMs=45000){
+ const ctrl=new AbortController();
+ const timer=setTimeout(()=>ctrl.abort(),timeoutMs);
+ try{
+  const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json','X-Panel':token},body:JSON.stringify(body),signal:ctrl.signal});
+  return await r.json();
+ }finally{
+  clearTimeout(timer);
+ }
 }
 
 function collectDataSource(sources,warnings,res,label){
@@ -725,8 +731,8 @@ const pageHandlers={
  // PAGE 3: 03 情绪与宏观 (FinBERT 舆情 + FRED 宏观)
  async 'sentiment-macro'(token){
   const [sentRes,macroRes]=await Promise.all([
-   postJson('/analysis',{module:'sentiment',symbol},token).catch(()=>({error:'新闻情绪暂不可用'})),
-   postJson('/analysis',{module:'macro',symbol},token).catch(()=>({error:'宏观数据暂不可用'}))
+   postJson('/analysis',{module:'sentiment',symbol},token,90000).catch(()=>({error:'新闻情绪加载超时（首次运行正在后台下载 FinBERT 权重，可稍后点刷新）'})),
+   postJson('/analysis',{module:'macro',symbol},token,35000).catch(()=>({error:'宏观数据加载超时，请点击刷新重试'}))
   ]);
   const sources=[],warnings=[];
   collectAnalysisSource(sources,warnings,sentRes);

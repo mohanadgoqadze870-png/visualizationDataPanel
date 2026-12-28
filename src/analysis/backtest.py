@@ -1,5 +1,9 @@
+import threading
+
 import numpy as np
 from src.storage.cache import Unavailable
+
+BT_LOCK = threading.Lock()
 
 
 def targets(prices, fast, slow):
@@ -36,7 +40,8 @@ def simulate(prices, fast, slow, fee_bps=0.0):
         rate = fee_bps / 10000.0
         kwargs["commissions"] = lambda q, p: abs(q) * p * rate
     test = bt.Backtest(strategy, series.to_frame(), **kwargs)
-    test.run()
+    with BT_LOCK:
+        test.run()
     nav = test.strategy.prices.loc[weights.index]
     baseline = series / series.iloc[0] * 100
     hold_stats = summary(baseline)
