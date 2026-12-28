@@ -17,7 +17,7 @@ from src.storage.watchlist import load_watchlist, save_watchlist
 os.environ.setdefault("MPLCONFIGDIR", str(ROOT / "data/mpl"))
 ANALYSIS_LOCK = threading.Lock()
 HOST = "127.0.0.1"
-PORT = 8766
+PORT = int(os.environ.get("PORT", "8766"))
 ORIGIN = f"http://{HOST}:{PORT}"
 TOKEN = secrets.token_hex(24)
 LOCK = threading.Lock()

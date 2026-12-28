@@ -170,7 +170,7 @@ function attachSuggest(input,box,onPick){
  function draw(q){
   box.replaceChildren();
   const head=el('div','','suggest-head');
-  head.append(el('span',q?'猜你想搜 · 支持代码 / 中英文名 / 拼写容错':'热门美股速选'),el('span','↑↓ 选择 · ↵ 确认'));
+  head.append(el('span',q?'猜你想搜 · 代码/中英文/纠错':'热门美股速选'),el('span','↑↓ · ↵'));
   box.append(head);
   if(!items.length){
    box.append(el('div','未找到相近标的，可直接输入准确美股代码（如 NVDA）','suggest-empty'));
