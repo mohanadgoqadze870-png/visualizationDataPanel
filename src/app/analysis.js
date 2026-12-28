@@ -81,6 +81,21 @@ const options={
  method:'risk',
  symbols:[...new Set([symbol,...watchlist])].slice(0,4).join(',')
 };
+function portfolioSymbols(){
+ return [...new Set(String(options.symbols||'').split(',').map(x=>x.trim().toUpperCase()).filter(valid))].slice(0,6);
+}
+function setPortfolioSymbols(list,autoRun=true){
+ const next=[...new Set(list.map(x=>x.trim().toUpperCase()).filter(valid))].slice(0,6);
+ options.symbols=next.join(',');
+ renderPortfolioBar();
+ if(!autoRun)return;
+ if(next.length<2){
+  $('#message2').className='';
+  $('#message2').textContent='当前仅选了 '+next.length+' 只股票，请在右侧搜索框再添加至少 '+(2-next.length)+' 只即可自动计算组合风险。';
+  return;
+ }
+ run();
+}
 
 const colors=['#0b6b5c','#4f6fa8','#cf8c36','#7d5fa0','#378b9c','#b54234'];
 const fmt=(x,s='',p=2)=>Number.isFinite(x)?x.toLocaleString('zh-CN',{minimumFractionDigits:p,maximumFractionDigits:p})+s:'—';
@@ -1289,39 +1304,27 @@ function controls(){
   control('fee_bps','单边交易成本（费+滑点）',{'0':'0.00%（无摩擦）','5':'0.05%（低佣）','10':'0.10%（常规参考）','25':'0.25%（高冲击）'});
  }
  if(tab==='portfolio'){
-  const label=el('label','标的组合（2–6 只，支持中英文搜）');
-  const anchor=el('div','','suggest-anchor');
-  const node=el('input');
-  node.type='text';node.name='symbols';node.required=true;node.autocomplete='off';node.spellcheck=false;
-  node.placeholder='如 NVDA,AAPL,英伟达';
-  node.value=options.symbols;
-  const sBox=el('div','','suggest-box');sBox.hidden=true;
-  anchor.append(node,sBox);
-  label.append(anchor);form.append(label);
-  attachMultiSuggest(node,sBox,{
-   onPick(sym,prefixTokens){
-    const next=[...new Set([...prefixTokens,sym])];
-    node.value=next.join(',');
-    options.symbols=node.value;
-    node.focus();
-   }
-  });
   control('method','配置方法',{risk:'风险平价',hrp:'层次风险平价',equal:'等权配置'});
+  const sel=form.querySelector('select[name="method"]');
+  if(sel)sel.onchange=()=>{options.method=sel.value;if(portfolioSymbols().length>=2)run()};
   const fillBtn=el('button','代入自选股','ghost-btn');
   fillBtn.type='button';
   fillBtn.onclick=()=>{
    const picks=watchlist.slice(0,6);
-   if(picks.length<2)return;
-   options.symbols=picks.join(',');
-   const inp=form.querySelector('input[name="symbols"]');
-   if(inp)inp.value=options.symbols;
-   run();
+   if(picks.length<2){
+    $('#message2').className='';
+    $('#message2').textContent='自选股目前不足 2 只，请在下方搜索框继续添加标的。';
+    return;
+   }
+   setPortfolioSymbols(picks,true);
   };
   form.append(fillBtn);
  }
  if(form.children.length){
   const btn=el('button','重新计算','main');btn.type='submit';form.append(btn);
  }
+ $('#portfolioBar').hidden=tab!=='portfolio';
+ if(tab==='portfolio')renderPortfolioBar();
 }
 
 function cacheKey(){
@@ -1661,7 +1664,7 @@ function attachMultiSuggest(input,box,{onPick,excludeList=null}){
  function draw(q){
   box.replaceChildren();
   const head=el('div','','suggest-head');
-  head.append(el('span',q?'猜你想搜 · 代码/中英文/纠错':'热门美股速选（逗号可继续加）'),el('span','↑↓ · ↵'));
+  head.append(el('span',q?'猜你想搜 · 代码/中英文/纠错':'热门美股速选 · 点击即添加'),el('span','↑↓ · ↵'));
   box.append(head);
   if(!items.length){
    box.append(el('div','未找到相近标的，可直接输入美股代码后用逗号分隔','suggest-empty'));
@@ -2015,6 +2018,61 @@ async function updateWatchlistServer(nextList){
   $('#autoMsg').textContent='保存自选股失败，请检查本机服务。';
  }
 }
+
+function renderPortfolioBar(){
+ const list=portfolioSymbols();
+ const box=$('#portfolioChips');
+ if(!box)return;
+ box.replaceChildren();
+ for(const s of list){
+  const chip=el('span','','watch-chip active');
+  const lbl=el('button',s);
+  lbl.type='button';
+  lbl.title='查看 '+s+' 个股研究';
+  lbl.onclick=()=>{tab='research';symbol=s;controls();run()};
+  const del=el('button','×','watch-del');
+  del.type='button';
+  del.title='从组合移出 '+s;
+  del.setAttribute('aria-label','移出 '+s);
+  del.onclick=()=>setPortfolioSymbols(list.filter(x=>x!==s),true);
+  chip.append(lbl,del);
+  box.append(chip);
+ }
+ const badge=$('#portfolioCount');
+ badge.textContent=list.length+' / 6';
+ badge.className=list.length<2?'tag warn':'tag ok';
+ const inp=$('#portfolioAddInput');
+ inp.disabled=list.length>=6;
+ inp.placeholder=list.length>=6?'已达 6 只上限，点胶囊 × 可替换':'+ 搜代码或中英文名添加（如 台积电 / AVGO）';
+}
+
+attachMultiSuggest($('#portfolioAddInput'),$('#portfolioAddSuggest'),{
+ excludeList:portfolioSymbols,
+ onPick(sym){
+  $('#portfolioAddInput').value='';
+  const cur=portfolioSymbols();
+  if(cur.length>=6||cur.includes(sym))return;
+  setPortfolioSymbols([...cur,sym],true);
+ }
+});
+$('#portfolioAddInput').addEventListener('keydown',e=>{
+ if(e.key!=='Enter')return;
+ const raw=$('#portfolioAddInput').value.trim();
+ if(!raw)return;
+ e.preventDefault();
+ const cur=portfolioSymbols();
+ if(cur.length>=6)return;
+ const up=raw.toUpperCase();
+ let picked=valid(up)?up:'';
+ if(!picked){
+  const m=localSearch(raw,1);
+  if(m.length&&m[0].score>=75)picked=m[0].symbol;
+ }
+ if(picked&&!cur.includes(picked)){
+  $('#portfolioAddInput').value='';
+  setPortfolioSymbols([...cur,picked],true);
+ }
+});
 
 attachMultiSuggest($('#autoWatchInput'),$('#autoWatchSuggest'),{
  excludeList:()=>watchlist,

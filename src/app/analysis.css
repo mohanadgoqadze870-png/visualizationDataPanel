@@ -136,6 +136,16 @@ body{background:var(--canvas);font-variant-numeric:tabular-nums}
 #params input[type=number],.inline-params input[type=number]{width:84px;font-family:var(--mono);font-weight:600}
 #params input[type=text]{width:250px;font-family:var(--mono);font-weight:600}
 #params .suggest-anchor{position:relative}
+
+/* Visual Tag-based Portfolio Builder (No Commas!) */
+.portfolio-bar{width:100%;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px 14px;padding-top:12px;margin-top:2px;border-top:1px solid #edf2f0}
+.portfolio-chips-wrap{display:flex;align-items:center;flex-wrap:wrap;gap:7px;min-width:0}
+.portfolio-bar-label{font-size:12px;font-weight:700;color:var(--dim);white-space:nowrap}
+.portfolio-add-wrap{flex:0 1 300px;min-width:220px}
+.portfolio-add-wrap .suggest-anchor{width:100%}
+.portfolio-add-wrap input{width:100%;height:36px;padding:7px 11px;font-size:13px;border-radius:9px;background:var(--surface-soft);border:1px solid var(--line-strong)}
+.portfolio-add-wrap input:focus{background:var(--surface);border-color:var(--accent)}
+.portfolio-add-wrap input:disabled{opacity:.6;cursor:not-allowed}
 #params button,.inline-params button{align-self:end}
 select{border-radius:8px;font:inherit;border:1px solid var(--line-strong);background:var(--surface);color:var(--ink);cursor:pointer}
 select:focus{outline:2px solid #35ab99;outline-offset:1px}

@@ -31,6 +31,19 @@
       <form id="params"></form>
       <button type="button" id="refreshBtn" class="ghost-btn" title="忽略页面缓存并重新拉取当前页数据">刷新</button>
     </div>
+    <div id="portfolioBar" class="portfolio-bar" hidden aria-label="组合标的池">
+      <div class="portfolio-chips-wrap">
+        <span class="portfolio-bar-label">组合标的</span>
+        <div id="portfolioChips" class="quick-tickers"></div>
+        <span id="portfolioCount" class="tag ok">3 / 6</span>
+      </div>
+      <div class="portfolio-add-wrap">
+        <div class="suggest-anchor">
+          <input id="portfolioAddInput" type="text" maxlength="40" placeholder="+ 搜代码或中英文名添加（如 台积电 / AVGO）" autocomplete="off" spellcheck="false">
+          <div id="portfolioAddSuggest" class="suggest-box" hidden></div>
+        </div>
+      </div>
+    </div>
   </section>
 
   <nav id="subnav" class="subnav" aria-label="页内分区跳转" hidden></nav>
