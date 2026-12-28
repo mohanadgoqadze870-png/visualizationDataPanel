@@ -31,11 +31,14 @@ const cache=new Map();
 let panelToken='';
 
 const keyFields=[
+ ['OLLAMA_API_KEY','AI API Key（OpenAI 兼容接口）','云端调用 AI 解读摘要（非本地部署），留空则静默降级',''],
+ ['OLLAMA_BASE_URL','AI Base URL（OpenAI 兼容地址）','默认 https://ollama.com/v1，可替换为任意 OpenAI 兼容云端地址',''],
+ ['OLLAMA_MODEL','AI 模型名称','默认 glm-5.3-flash',''],
  ['FMP_API_KEY','FMP API Key','可选 · 财报扩展数据（免费层约 250 次/天）','https://site.financialmodelingprep.com/developer/docs/dashboard'],
  ['FRED_API_KEY','FRED API Key','可选 · 美国宏观利率/通胀/就业/GDP','https://fred.stlouisfed.org/docs/api/api_key.html'],
- ['SEC_USER_AGENT','SEC 联系信息','免 Key · 填英文名称与邮箱，访问 SEC 申报时发送',''],
- ['OLLAMA_API_KEY','Ollama API Key','可选 · 预留给后续 AI 摘要解读','']
+ ['SEC_USER_AGENT','SEC 联系信息','免 Key · 填英文名称与邮箱，访问 SEC 申报时发送','']
 ];
+let aiConfig={base_url:'https://ollama.com/v1',model:'glm-5.3-flash'};
 
 // Watchlist (persisted in localStorage)
 const WATCH_KEY='vdp_watchlist_v1';
@@ -694,7 +697,7 @@ const pageHandlers={
 const pageRenderers={
  research(bundle){
   const {prices,financials,forecasts,valuation,peers}=bundle;
-  setSubnav([['sec-market','行情与财报'],['sec-valuation','企业估值 (DCF)'],['sec-peers','同业对比']]);
+  setSubnav([['sec-market','行情与财报'],['sec-valuation','企业估值 (DCF)'],['sec-peers','同业对比'],['sec-ai','AI 解读']]);
 
   // Extract price stats
   const pRows=(!prices.error&&Array.isArray(prices.rows))?[...prices.rows].reverse():[];
@@ -769,6 +772,46 @@ const pageRenderers={
   // Section 3: 同业对比
   const s3=createSection('sec-peers','PART 03','同业横评','相对估值倍数与盈利质量对照');
   renderPeersSection(s3.sec,peersData,peers.error);
+
+  // Section 4: 可选云端 AI 解读（D4：OpenAI 兼容接口，仅基于当前页已核验结构化数据）
+  const s4=createSection('sec-ai','PART 04','AI 解读摘要（云端 OpenAI 兼容接口）','仅把当前页已核验的结构化数据与来源送入模型，禁止编造新数字');
+  const aiBtn=el('button','生成 AI 解读（'+aiConfig.model+'）','main');
+  aiBtn.type='button';
+  s4.head.append(aiBtn);
+  const aiOut=el('div','点击右上角按钮调用你在「密钥配置」中填写的云端 OpenAI 兼容接口，对本页行情、估值与同业数据生成中文摘要；未配置 API Key 时保持静默，不影响常规研究。','empty-note');
+  s4.sec.append(aiOut);
+  aiBtn.onclick=async()=>{
+   aiBtn.disabled=true;
+   aiOut.className='empty-note';
+   aiOut.textContent='正在调用云端 OpenAI 兼容接口（'+aiConfig.model+'）生成摘要…';
+   const lines=[
+    '标的：'+symbol,
+    '行情：最近收盘 '+money(lastClose)+'（近 '+dates.length+' 日 '+signedPct(periodRet,1)+'，区间 '+money(minP)+' - '+money(maxP)+'）'
+   ];
+   if(valData)lines.push('简化DCF：估值 '+money(valData.value)+'/股，较现价 '+signedPct(valGap,1)+'，终值占比 '+pct(valData.residual/valData.value*100,1)+'，PE '+fmt(valData.pe,'×')+'，EPS '+money(valData.eps)+'，FCF/股 '+money(valData.fcf));
+   if(peersData)lines.push('同业对比：'+peersData.rows.map(r=>r.symbol+'(PE='+fmt(r.pe,'×')+', 净利率='+pct(r.margin)+', ROE='+pct(r.roe)+')').join('；')+'；同业中位数 PE='+fmt(peersData.median.pe,'×')+'、净利率='+pct(peersData.median.margin));
+   try{
+    if(!panelToken){
+     const st=await (await fetch('/status')).json();
+     panelToken=st.token;
+    }
+    const res=await postJson('/analysis/ai',{context:lines.join('\n')},panelToken);
+    if(res.error){aiOut.textContent=res.error;return}
+    if(res.status==='ok'&&res.text){
+     aiOut.className='panel ai-result';
+     aiOut.replaceChildren(
+      el('div','AI 生成，仅供参考 · 模型 '+res.model+'（云端 OpenAI 兼容接口，仅基于上方已核验数据）','ai-badge'),
+      el('pre',res.text,'ai-text')
+     );
+    }else{
+     aiOut.textContent=res.reason||'未启用 AI 解读，请在顶栏「密钥配置」填入 AI API Key 与 Base URL。';
+    }
+   }catch{
+    aiOut.textContent='调用失败，请检查网络连接或确认已配置正确的 OpenAI 兼容 Base URL 与 API Key。';
+   }finally{
+    aiBtn.disabled=false;
+   }
+  };
 
   return [
    ['行情与财报口径','日线优先取 Yahoo Finance 复权收盘，失败时自动降级至 Stock Analysis；年度财报与分析师一致预期取自 Stock Analysis 公开汇总页。'],
@@ -1262,7 +1305,8 @@ async function run(force=false){
   const status=await (await fetch('/status')).json();
   if(id!==seq)return;
   panelToken=status.token;
-  syncKeyDialog(status.enabled||{});
+  if(status.ai)aiConfig=status.ai;
+  syncKeyDialog(status.enabled||{},aiConfig);
   const r=await pageHandlers[tab](status.token);
   if(id!==seq)return;
   if(r.error){$('#message2').className='';$('#message2').textContent=r.error;return}
@@ -1555,23 +1599,27 @@ window.addEventListener('hashchange',()=>{
  if(mapped&&mapped!==tab){tab=mapped;controls();run()}
 });
 
-function syncKeyDialog(enabled){
- const saved=keyFields.filter(([k])=>enabled[k]).length;
- $('#keyBtn').textContent='密钥配置 ('+saved+'/'+keyFields.length+')';
+function syncKeyDialog(enabled,ai=aiConfig){
+ const secretKeys=['OLLAMA_API_KEY','FMP_API_KEY','FRED_API_KEY','SEC_USER_AGENT'];
+ const saved=secretKeys.filter(k=>enabled[k]).length;
+ $('#keyBtn').textContent='密钥配置 ('+saved+'/'+secretKeys.length+')';
  const box=$('#keyInputs');
  box.replaceChildren();
  for(const [key,title,desc,href] of keyFields){
   const div=el('div','','field'),label=el('label',title,'label'),p=el('p',desc);
   label.htmlFor='dlg_'+key;
-  label.append(el('span',enabled[key]?'已保存':'未填写',enabled[key]?'tag ok':'tag'));
+  const isPlain=key==='OLLAMA_BASE_URL'||key==='OLLAMA_MODEL';
+  const curVal=key==='OLLAMA_BASE_URL'?ai.base_url:key==='OLLAMA_MODEL'?ai.model:'';
+  if(isPlain)label.append(el('span',curVal,'tag ok'));
+  else label.append(el('span',enabled[key]?'已保存':'未填写',enabled[key]?'tag ok':'tag'));
   if(href)p.append(' ',link('获取 Key',href));
   const input=el('input');
   input.id='dlg_'+key;
-  input.type=key==='SEC_USER_AGENT'?'text':'password';
-  input.placeholder=enabled[key]?'留空保留原值':key==='SEC_USER_AGENT'?'Name you@example.com':'粘贴密钥';
+  input.type=(key==='SEC_USER_AGENT'||isPlain)?'text':'password';
+  input.placeholder=isPlain?curVal:(enabled[key]?'留空保留原值':key==='SEC_USER_AGENT'?'Name you@example.com':'粘贴 API Key');
   input.autocomplete='off';input.maxLength=512;input.spellcheck=false;
   div.append(label,p,input);
-  if(enabled[key]){
+  if(!isPlain&&enabled[key]){
    const clear=el('label','','foot clear-row'),check=el('input');
    check.type='checkbox';check.id='dlg_clear_'+key;
    clear.append(check,' 保存时清除此项');
@@ -1587,7 +1635,8 @@ $('#keyBtn').onclick=async()=>{
  try{
   const status=await (await fetch('/status')).json();
   panelToken=status.token;
-  syncKeyDialog(status.enabled||{});
+  if(status.ai)aiConfig=status.ai;
+  syncKeyDialog(status.enabled||{},aiConfig);
  }catch{}
  keyDialog.showModal();
 };
@@ -1609,7 +1658,8 @@ $('#keyForm').onsubmit=async e=>{
   e.target.reset();
   const status=await (await fetch('/status')).json();
   panelToken=status.token;
-  syncKeyDialog(status.enabled||{});
+  if(status.ai)aiConfig=status.ai;
+  syncKeyDialog(status.enabled||{},aiConfig);
   cache.clear();
   $('#keyMsg').textContent='已保存至 .env，可刷新当前页生效。';
  }catch{

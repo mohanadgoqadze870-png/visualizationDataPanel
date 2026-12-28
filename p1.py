@@ -151,10 +151,12 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, FileNotFoundError) as e:
                 return self.reply({"error": str(e)}, 404)
         if self.path == "/status":
+            cfg = load()
             return self.reply(
                 {
                     "token": TOKEN,
-                    "enabled": {k: bool(v) for k, v in load().credentials.items()},
+                    "enabled": {k: bool(v) for k, v in cfg.credentials.items()},
+                    "ai": {"base_url": cfg.base_url, "model": cfg.model},
                 }
             )
         self.reply({}, 404)
@@ -184,6 +186,21 @@ class Handler(BaseHTTPRequestHandler):
                     result = analyze(self.server.cache, load(), data)
                 json.dumps(result, allow_nan=False)
                 return self.reply(result)
+            if self.path == "/analysis/ai":
+                from src.analysis import llm_summary
+
+                context = str(data.get("context") or "").strip()
+                if not context or len(context) > 16000:
+                    return self.reply({"error": "缺少可供解读的结构化数据"}, 400)
+                res = llm_summary.summarize(context, load())
+                return self.reply(
+                    {
+                        "status": res.status,
+                        "model": res.model,
+                        "text": res.text,
+                        "reason": res.reason,
+                    }
+                )
             if self.path == "/stream":
                 return self.reply(horizon.refresh(data.get("force") is True))
             if self.path == "/settings":

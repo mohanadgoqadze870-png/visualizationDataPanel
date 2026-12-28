@@ -25,10 +25,12 @@ const pages=[
 ];
 
 const fields=[
+  ['OLLAMA_API_KEY','AI API Key（OpenAI 兼容接口）','云端调用 AI 解读摘要（如 Ollama Cloud / 智谱 / OpenAI 等），留空则静默降级',''],
+  ['OLLAMA_BASE_URL','AI Base URL（OpenAI 兼容地址）','默认 https://ollama.com/v1，可填任意兼容 /chat/completions 的云端地址',''],
+  ['OLLAMA_MODEL','AI 模型名称','默认 glm-5.3-flash，需与上方接口支持的模型 ID 一致',''],
   ['FMP_API_KEY','FMP API Key','可选 · 财报扩展数据（免费层约 250 次/天）','https://site.financialmodelingprep.com/developer/docs/dashboard'],
   ['FRED_API_KEY','FRED API Key','可选 · 美国宏观利率/通胀/就业/GDP','https://fred.stlouisfed.org/docs/api/api_key.html'],
-  ['SEC_USER_AGENT','SEC 联系信息','免 Key · 填英文名称与邮箱，访问 SEC 申报时发送',''],
-  ['OLLAMA_API_KEY','Ollama API Key','可选 · 预留给后续 AI 摘要解读','']
+  ['SEC_USER_AGENT','SEC 联系信息','免 Key · 填英文名称与邮箱，访问 SEC 申报时发送','']
 ];
 
 let token='',enabled={};
@@ -278,10 +280,11 @@ function openDirectory(note=''){
   $('#symbol').value=s;
   syncWatchState();
 
-  const savedCount=fields.filter(([k])=>enabled[k]).length;
+  const secretKeys=['OLLAMA_API_KEY','FMP_API_KEY','FRED_API_KEY','SEC_USER_AGENT'];
+  const savedCount=secretKeys.filter(k=>enabled[k]).length;
   $('#dirSymbolBadge').textContent=s;
   const kBadge=$('#dirKeyBadge');
-  kBadge.textContent='已配置密钥 '+savedCount+' / '+fields.length;
+  kBadge.textContent='已配置密钥 '+savedCount+' / '+secretKeys.length;
   kBadge.className=savedCount?'tag ok':'tag';
   $('#dirSubtitle').textContent=note||'进入任意页面后，仍可通过顶部导航栏随时一键切换其他页面（支持快捷键 1–5）';
 
@@ -305,25 +308,31 @@ function openDirectory(note=''){
 
 async function loadStatus(){
   const res=await fetch('/status');
-  ({token,enabled}=await res.json());
-  const savedCount=fields.filter(([k])=>enabled[k]).length;
+  const payload=await res.json();
+  ({token,enabled}=payload);
+  const aiCfg=payload.ai||{base_url:'https://ollama.com/v1',model:'glm-5.3-flash'};
+  const secretKeys=['OLLAMA_API_KEY','FMP_API_KEY','FRED_API_KEY','SEC_USER_AGENT'];
+  const savedCount=secretKeys.filter(k=>enabled[k]).length;
   const badge=$('#keySummary');
-  badge.textContent='已配置 '+savedCount+' / '+fields.length;
+  badge.textContent='已配置 '+savedCount+' / '+secretKeys.length;
   badge.className=savedCount?'tag ok':'tag';
 
   $('#inputs').replaceChildren();
   for(const [key,title,desc,url] of fields){
     const div=el('div','','field'),label=el('label',title,'label'),p=el('p',desc);
     label.htmlFor=key;
-    label.append(el('span',enabled[key]?'已保存':'未填写',enabled[key]?'tag ok':'tag'));
+    const isPlain=key==='OLLAMA_BASE_URL'||key==='OLLAMA_MODEL';
+    const curVal=key==='OLLAMA_BASE_URL'?aiCfg.base_url:key==='OLLAMA_MODEL'?aiCfg.model:'';
+    if(isPlain)label.append(el('span',curVal,'tag ok'));
+    else label.append(el('span',enabled[key]?'已保存':'未填写',enabled[key]?'tag ok':'tag'));
     if(url)p.append(' ',link('获取 Key ↗',url));
     const input=el('input');
     input.id=key;
-    input.type=key==='SEC_USER_AGENT'?'text':'password';
-    input.placeholder=enabled[key]?'留空保留原值':key==='SEC_USER_AGENT'?'Name you@example.com':'粘贴密钥';
+    input.type=(key==='SEC_USER_AGENT'||isPlain)?'text':'password';
+    input.placeholder=isPlain?curVal:(enabled[key]?'留空保留原值':key==='SEC_USER_AGENT'?'Name you@example.com':'粘贴 API Key');
     input.autocomplete='off';input.maxLength=512;input.spellcheck=false;
     div.append(label,p,input);
-    if(enabled[key]){
+    if(!isPlain&&enabled[key]){
       const clear=el('label','','foot clear-row'),check=el('input');
       check.type='checkbox';check.id='clear_'+key;
       clear.append(check,' 保存时清除此项');

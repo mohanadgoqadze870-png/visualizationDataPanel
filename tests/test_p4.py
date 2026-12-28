@@ -56,10 +56,21 @@ def test_llm_summary_modes(tmp_path):
     skipped = llm_summary.summarize("# 报告\n内容", cfg)
     assert skipped.status == "skipped" and skipped.text is None
 
-    save_credentials({"OLLAMA_API_KEY": "dummy_ollama_key"}, root=tmp_path)
+    save_credentials(
+        {
+            "OLLAMA_API_KEY": "dummy_ollama_key",
+            "OLLAMA_BASE_URL": "https://api.example.com/v1",
+            "OLLAMA_MODEL": "glm-5.3-flash",
+        },
+        root=tmp_path,
+    )
     cfg = load(tmp_path)
+    assert cfg.base_url == "https://api.example.com/v1" and cfg.model == "glm-5.3-flash"
+    with pytest.raises(ValueError):
+        save_credentials({"OLLAMA_BASE_URL": "ftp://bad"}, root=tmp_path)
 
     def ok_handler(req):
+        assert str(req.url) == "https://api.example.com/v1/chat/completions"
         assert req.headers["Authorization"] == "Bearer dummy_ollama_key"
         return httpx.Response(
             200,

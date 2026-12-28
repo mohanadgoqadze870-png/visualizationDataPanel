@@ -48,7 +48,7 @@ def save_credentials(changes, clear=(), root=ROOT):
 
     from dotenv import set_key
 
-    allowed = set(load(root).credentials)
+    allowed = set(load(root).credentials) | {"OLLAMA_BASE_URL", "OLLAMA_MODEL"}
     if (
         not isinstance(changes, dict)
         or not isinstance(clear, (tuple, list))
@@ -70,6 +70,12 @@ def save_credentials(changes, clear=(), root=ROOT):
         if key == "SEC_USER_AGENT":
             if not re.fullmatch(r"[^@]+\s+[^\s@]+@[^\s@]+\.[^\s@]+", value):
                 raise ValueError("SEC 请填写英文名称、空格和联系邮箱")
+        elif key == "OLLAMA_BASE_URL":
+            if not re.fullmatch(r"https?://[^\s]+", value):
+                raise ValueError("AI 接口 Base URL 须以 http:// 或 https:// 开头")
+        elif key == "OLLAMA_MODEL":
+            if not re.fullmatch(r"[a-zA-Z0-9._:/-]+", value):
+                raise ValueError("模型名称格式不正确")
         elif not re.fullmatch(r"[a-zA-Z0-9._~+/=:-]+", value):
             raise ValueError("请检查密钥中是否含有空格或多余字符")
         updates[key] = value
