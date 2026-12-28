@@ -39,6 +39,7 @@ const keyFields=[
  ['SEC_USER_AGENT','SEC 联系信息','免 Key · 填英文名称与邮箱，访问 SEC 申报时发送','']
 ];
 let aiConfig={base_url:'https://ollama.com/v1',model:'glm-5.3-flash'};
+let enabledKeys={};
 
 // Watchlist (persisted in localStorage)
 const WATCH_KEY='vdp_watchlist_v1';
@@ -626,43 +627,52 @@ function collectAnalysisSource(sources,warnings,res){
 }
 
 const pageHandlers={
- // PAGE 1: 01 个股研究 (财报/行情/预期/估值/同业 一站式)
+ // PAGE 1: 01 个股研究 (财报/行情/预期/估值/同业/SEC申报 一站式)
  async research(token){
-  const [prices,financials,forecasts,valRes,peersRes]=await Promise.all([
+  const reqs=[
    postJson('/data',{symbol,field:'prices'},token).catch(()=>({error:'日线行情拉取失败'})),
    postJson('/data',{symbol,field:'financials'},token).catch(()=>({error:'财报摘要拉取失败'})),
    postJson('/data',{symbol,field:'forecasts'},token).catch(()=>({error:'盈利预期拉取失败'})),
    postJson('/analysis',{module:'valuation',symbol,growth:options.growth,discount:options.discount,terminal:options.terminal},token).catch(()=>({error:'估值模块暂不可用'})),
-   postJson('/analysis',{module:'peers',symbol},token).catch(()=>({error:'同业对比暂不可用'}))
-  ]);
+   postJson('/analysis',{module:'peers',symbol},token).catch(()=>({error:'同业对比暂不可用'})),
+   enabledKeys.SEC_USER_AGENT
+    ?postJson('/data',{symbol,field:'filings'},token).catch(()=>({error:'SEC 申报拉取失败'}))
+    :Promise.resolve({needsSec:true})
+  ];
+  const [prices,financials,forecasts,valRes,peersRes,filings]=await Promise.all(reqs);
   const sources=[],warnings=[];
   collectDataSource(sources,warnings,prices,symbol+' 日线行情');
   collectDataSource(sources,warnings,financials,symbol+' 财报摘要');
   collectDataSource(sources,warnings,forecasts,symbol+' 盈利预期');
+  if(!filings.needsSec)collectDataSource(sources,warnings,filings,symbol+' SEC 10-K/10-Q/8-K');
   collectAnalysisSource(sources,warnings,valRes);
   collectAnalysisSource(sources,warnings,peersRes);
   return {
    computed:valRes.computed||peersRes.computed||new Date().toISOString(),
    sources,
    warnings:[...new Set(warnings)],
-   data:{prices,financials,forecasts,valuation:valRes,peers:peersRes}
+   data:{prices,financials,forecasts,filings,valuation:valRes,peers:peersRes}
   };
  },
 
- // PAGE 2: 02 机构与高管 (13F 机构持仓 + Form 4 高管交易)
+ // PAGE 2: 02 机构与高管 (13F 机构持仓 + 伯克希尔 13F 季度变动 + Form 4 高管交易)
  async institutional(token){
-  const [holders,insiders]=await Promise.all([
+  const [holders,insiders,berkshireDiff]=await Promise.all([
    postJson('/data',{symbol,field:'holders'},token).catch(()=>({error:'13F 机构持仓拉取失败'})),
-   postJson('/data',{symbol,field:'insiders'},token).catch(()=>({error:'Form 4 高管交易拉取失败'}))
+   postJson('/data',{symbol,field:'insiders'},token).catch(()=>({error:'Form 4 高管交易拉取失败'})),
+   enabledKeys.SEC_USER_AGENT
+    ?postJson('/data',{symbol,field:'berkshire_diff'},token).catch(()=>({error:'伯克希尔 13F 季度变动拉取失败'}))
+    :Promise.resolve({needsSec:true})
   ]);
   const sources=[],warnings=[];
   collectDataSource(sources,warnings,holders,symbol+' 13F 机构持仓');
   collectDataSource(sources,warnings,insiders,symbol+' Form 4 高管交易');
+  if(!berkshireDiff.needsSec)collectDataSource(sources,warnings,berkshireDiff,'伯克希尔 13F 季度变动');
   return {
    computed:new Date().toISOString(),
    sources,
    warnings:[...new Set(warnings)],
-   data:{holders,insiders}
+   data:{holders,insiders,berkshireDiff}
   };
  },
 
@@ -696,7 +706,7 @@ const pageHandlers={
 
 const pageRenderers={
  research(bundle){
-  const {prices,financials,forecasts,valuation,peers}=bundle;
+  const {prices,financials,forecasts,filings,valuation,peers}=bundle;
   setSubnav([['sec-market','行情与财报'],['sec-valuation','企业估值 (DCF)'],['sec-peers','同业对比'],['sec-ai','AI 解读']]);
 
   // Extract price stats
@@ -765,6 +775,26 @@ const pageRenderers={
    panel('分析师一致盈利预期','',dGrid).append(el('div',forecasts.error||'暂无分析师预期数据。','empty-note'));
   }
 
+  // SEC 10-K/10-Q/8-K filings table
+  if(filings&&!filings.needsSec&&!filings.error&&filings.rows?.length){
+   const secRows=filings.rows.map(r=>[
+    r['披露日期']||'—',
+    {text:r['表单']||'—',badge:r['表单']==='10-K'?'年报':r['表单']==='10-Q'?'季报':'重大事项',badgeCls:r['表单']==='10-K'?'buy':''},
+    r['报告期']||'—',
+    /^https:\/\//i.test(r['原文']||'')?link('SEC 原文',r['原文']):'—'
+   ]);
+   table(s1.sec,'SEC 近期财报与重大事项申报（10-K / 10-Q / 8-K）',['披露日期','表单','报告期','官方原文'],secRows,{sub:'直连 SEC EDGAR 官方归档',initialLimit:6});
+  }else if(filings?.needsSec){
+   const fp=panel('SEC 近期财报与重大事项申报（10-K / 10-Q / 8-K）','免费免 Key，只需填联系邮箱即可直连 SEC EDGAR',s1.sec);
+   const note=el('div','','empty-note');
+   note.append('在顶栏「密钥配置」填写 SEC 联系信息（英文名 + 空格 + 邮箱）后，即可在此查看该股最近 25 份官方 10-K / 10-Q / 8-K 原文。 ');
+   const cfgBtn=el('button','去填写 SEC 联系信息','ghost-btn');
+   cfgBtn.type='button';cfgBtn.onclick=()=>$('#keyBtn').click();
+   note.append(cfgBtn);fp.append(note);
+  }else if(filings?.error){
+   panel('SEC 近期财报与重大事项申报（10-K / 10-Q / 8-K）','',s1.sec).append(el('div',filings.error,'empty-note'));
+  }
+
   // Section 2: 企业估值
   const s2=createSection('sec-valuation','PART 02','企业估值（简化 DCF 情景模拟）','自由现金流折现与 5×5 敏感性矩阵');
   renderValuationSection(s2.sec,s2.head,valData,valuation.error);
@@ -790,6 +820,8 @@ const pageRenderers={
    ];
    if(valData)lines.push('简化DCF：估值 '+money(valData.value)+'/股，较现价 '+signedPct(valGap,1)+'，终值占比 '+pct(valData.residual/valData.value*100,1)+'，PE '+fmt(valData.pe,'×')+'，EPS '+money(valData.eps)+'，FCF/股 '+money(valData.fcf));
    if(peersData)lines.push('同业对比：'+peersData.rows.map(r=>r.symbol+'(PE='+fmt(r.pe,'×')+', 净利率='+pct(r.margin)+', ROE='+pct(r.roe)+')').join('；')+'；同业中位数 PE='+fmt(peersData.median.pe,'×')+'、净利率='+pct(peersData.median.margin));
+   const srcLabels=[...document.querySelectorAll('#refs a')].map(a=>a.textContent).slice(0,6);
+   if(srcLabels.length)lines.push('数据来源标注：'+srcLabels.join(' | '));
    try{
     if(!panelToken){
      const st=await (await fetch('/status')).json();
@@ -821,8 +853,8 @@ const pageRenderers={
  },
 
  institutional(bundle){
-  const {holders,insiders}=bundle;
-  setSubnav([['sec-13f','13F 机构持仓'],['sec-form4','Form 4 高管交易']]);
+  const {holders,insiders,berkshireDiff}=bundle;
+  setSubnav([['sec-13f','13F 机构持仓'],['sec-berkshire','伯克希尔 13F 季度变动'],['sec-form4','Form 4 高管交易']]);
 
   const hRows=!holders.error&&Array.isArray(holders.rows)?holders.rows:[];
   const iRows=!insiders.error&&Array.isArray(insiders.rows)?insiders.rows:[];
@@ -880,8 +912,71 @@ const pageRenderers={
    s1.sec.append(el('div',(holders.error||'暂无 13F 机构持仓数据。')+'（提示：如需查询伯克希尔完整 13F 或其他 SEC 原始申报，可在顶部「数据中心与密钥」配置 SEC 联系信息。）','empty-note'));
   }
 
-  // Section 2: Form 4
-  const s2=createSection('sec-form4','PART 02','Form 4 高管与内部人交易监控','披露滞后 ≤2 个交易日 · 已排除拟售公告');
+  // Section 2: 伯克希尔最新 13F 跨季持仓变动（SEC EDGAR 原始 XML 解析）
+  const sB=createSection('sec-berkshire','PART 02','伯克希尔（Berkshire）最新 13F 季度持仓变动','SEC EDGAR 原始 13F-HR XML 跨季对比（全组合，与当前个股无关，滞后约 45 天）');
+  if(berkshireDiff&&!berkshireDiff.needsSec&&!berkshireDiff.error&&Array.isArray(berkshireDiff.rows)&&berkshireDiff.rows.length){
+   const bRows=berkshireDiff.rows;
+   const currQ=bRows[0]['本期截止']||'—',prevQ=bRows[0]['上期截止']||'—';
+   const cntNew=bRows.filter(r=>r['变动类型']==='新进').length;
+   const cntAdd=bRows.filter(r=>r['变动类型']==='增持').length;
+   const cntCut=bRows.filter(r=>r['变动类型']==='减持').length;
+   const cntExit=bRows.filter(r=>r['变动类型']==='清仓').length;
+   kpiGrid(sB.sec,[
+    {label:'对比报告期',value:currQ,delta:'上期 '+prevQ,deltaTone:'warn',sub:'披露滞后约 45 天，不含期权',tip:'对比伯克希尔最近两份 SEC 13F-HR 申报，按 CUSIP 聚合普通股持仓。'},
+    {label:'新进 / 增持',value:cntNew+' / '+cntAdd,valTone:(cntNew+cntAdd)>0?'up':'',delta:'新进 '+cntNew+' · 增持 '+cntAdd,deltaTone:'up',sub:'加仓或建仓标的数量',tip:'相对上一季度新增建仓或持股数增加的公司数量。'},
+    {label:'减持 / 清仓',value:cntCut+' / '+cntExit,valTone:(cntCut+cntExit)>0?'down':'',delta:'减持 '+cntCut+' · 清仓 '+cntExit,deltaTone:'warn',sub:'减仓或退出标的数量',tip:'相对上一季度持股数减少或完全清仓的公司数量。'},
+    {label:'覆盖持仓总数',value:bRows.length+' 只',delta:'不含期权头寸',deltaTone:'neutral',sub:'按市值变动绝对值排序',tip:'两期合并去重后的普通股 CUSIP 总数。'}
+   ]);
+
+   const box=panel('伯克希尔 13F 季度持仓变动明细（'+prevQ+' → '+currQ+'）','按市值变动幅度排序，可按变动类型筛选',sB.sec);
+   const filter=el('div','','options'),wrap=el('div','','scroll'),t=el('table');
+   const h=t.createTHead().insertRow();
+   ['公司','CUSIP','变动类型','本期股数','股数变动','变动比例','本期市值（美元）'].forEach(c=>h.append(el('th',c)));
+   const tbody=t.createTBody();
+   let pick='变动项';
+   const cats=[
+    ['变动项',cntNew+cntAdd+cntCut+cntExit],
+    ['新进',cntNew],['增持',cntAdd],['减持',cntCut],['清仓',cntExit],['全部',bRows.length]
+   ];
+   function drawDiff(){
+    tbody.replaceChildren();
+    for(const b of filter.children)b.setAttribute('aria-pressed',String(b.dataset.pick===pick));
+    const filtered=bRows.filter(r=>pick==='全部'?true:pick==='变动项'?r['变动类型']!=='不变':r['变动类型']===pick);
+    if(!filtered.length){
+     const tr=tbody.insertRow(),td=el('td','该分类下无持仓记录。','muted-cell');
+     td.colSpan=7;tr.append(td);return;
+    }
+    for(const r of filtered.slice(0,50)){
+     const tr=tbody.insertRow();
+     const act=r['变动类型']||'—';
+     const bCls=(act==='新进'||act==='增持')?'buy':(act==='减持'||act==='清仓')?'sell':'';
+     const tdCo=el('td',r['公司']||'—');
+     const tdCusip=el('td',r['CUSIP']||'—','muted-cell');
+     const tdAct=el('td');tdAct.append(el('span',act,'inline-badge'+(bCls?' '+bCls:'')));
+     const tdCur=el('td',Number.isFinite(r['本期股数'])?r['本期股数'].toLocaleString('zh-CN'):'—');
+     const tdDelta=el('td',Number.isFinite(r['股数变动'])?(r['股数变动']>0?'+':'')+r['股数变动'].toLocaleString('zh-CN'):'—',r['股数变动']>0?'num-up':r['股数变动']<0?'num-down':'muted-cell');
+     const tdPct=el('td',Number.isFinite(r['变动比例(%)'])?signedPct(r['变动比例(%)']):'—',r['变动比例(%)']>0?'num-up':r['变动比例(%)']<0?'num-down':'muted-cell');
+     const tdVal=el('td',Number.isFinite(r['本期市值'])?'$'+fmt(r['本期市值'],'',0):'—');
+     tr.append(tdCo,tdCusip,tdAct,tdCur,tdDelta,tdPct,tdVal);
+    }
+   }
+   for(const [name,cnt] of cats){
+    const b=el('button',name+' ('+cnt+')');b.type='button';b.dataset.pick=name;
+    b.onclick=()=>{pick=name;drawDiff()};filter.append(b);
+   }
+   wrap.append(t);box.append(filter,wrap);drawDiff();
+  }else if(berkshireDiff?.needsSec){
+   const note=el('div','','empty-note');
+   note.append('查看伯克希尔（CIK 0001067983）最新两期 SEC 13F-HR 持仓变动（新进 / 增持 / 减持 / 清仓）完全免费免 Key，只需在顶栏「密钥配置」填写 SEC 联系信息（英文名 + 空格 + 邮箱）。 ');
+   const cfgBtn=el('button','去填写 SEC 联系信息','ghost-btn');
+   cfgBtn.type='button';cfgBtn.onclick=()=>$('#keyBtn').click();
+   note.append(cfgBtn);sB.sec.append(note);
+  }else{
+   sB.sec.append(el('div',berkshireDiff?.error||'暂未获取到伯克希尔 13F 季度变动数据。','empty-note'));
+  }
+
+  // Section 3: Form 4
+  const s2=createSection('sec-form4','PART 03','Form 4 高管与内部人交易监控','披露滞后 ≤2 个交易日 · 已排除拟售公告');
   if(iRows.length){
    kpiGrid(s2.sec,[
     {label:'近期申报笔数',value:iRows.length+' 笔',delta:'已排除拟售公告',deltaTone:'neutral',sub:'来自 SEC Form 4 摘录',tip:'仅纳入已实际发生的 SEC Form 4 交易申报，已剔除尚未执行的 Form 144 拟售预告。'},
@@ -1305,8 +1400,9 @@ async function run(force=false){
   const status=await (await fetch('/status')).json();
   if(id!==seq)return;
   panelToken=status.token;
+  enabledKeys=status.enabled||{};
   if(status.ai)aiConfig=status.ai;
-  syncKeyDialog(status.enabled||{},aiConfig);
+  syncKeyDialog(enabledKeys,aiConfig);
   const r=await pageHandlers[tab](status.token);
   if(id!==seq)return;
   if(r.error){$('#message2').className='';$('#message2').textContent=r.error;return}
@@ -1658,8 +1754,9 @@ $('#keyForm').onsubmit=async e=>{
   e.target.reset();
   const status=await (await fetch('/status')).json();
   panelToken=status.token;
+  enabledKeys=status.enabled||{};
   if(status.ai)aiConfig=status.ai;
-  syncKeyDialog(status.enabled||{},aiConfig);
+  syncKeyDialog(enabledKeys,aiConfig);
   cache.clear();
   $('#keyMsg').textContent='已保存至 .env，可刷新当前页生效。';
  }catch{

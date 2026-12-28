@@ -33,6 +33,7 @@ FIELDS = {
     "filings",
     "form4",
     "berkshire",
+    "berkshire_diff",
     "fmp",
 }
 SERIES = {"GDP", "UNRATE", "CPIAUCSL", "FEDFUNDS"}

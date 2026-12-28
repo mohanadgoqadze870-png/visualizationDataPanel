@@ -95,6 +95,51 @@ def test_finbert_first_run_auto_download(tmp_path):
     ensure_model(folder, transport=httpx.MockTransport(lambda req: pytest.fail("should not download twice")))
 
 
+def test_query_berkshire_diff_end_to_end(tmp_path):
+    from src.config import save_credentials
+
+    save_credentials({"SEC_USER_AGENT": "Test App test@example.org"}, root=tmp_path)
+    cfg = load(tmp_path)
+    with database(cfg.db):
+        pass
+
+    def handler(req):
+        u = str(req.url)
+        if u.endswith("CIK0001067983.json"):
+            return httpx.Response(
+                200,
+                json={
+                    "filings": {
+                        "recent": {
+                            "form": ["13F-HR", "13F-HR"],
+                            "primaryDocument": ["primary.xml", "primary.xml"],
+                            "accessionNumber": ["0001-02", "0001-01"],
+                            "reportDate": ["2026-09-30", "2026-06-30"],
+                            "filingDate": ["2026-11-14", "2026-08-14"],
+                        }
+                    }
+                },
+            )
+        if u.endswith("index.json"):
+            return httpx.Response(200, json={"directory": {"item": [{"name": "infotable.xml"}]}})
+        if "000102/infotable.xml" in u:
+            return httpx.Response(
+                200,
+                text='<informationTable xmlns="urn:t"><infoTable><nameOfIssuer>APPLE INC</nameOfIssuer><cusip>037833100</cusip><value>25000</value><shrsOrPrnAmt><sshPrnamt>120</sshPrnamt></shrsOrPrnAmt></infoTable></informationTable>',
+            )
+        return httpx.Response(
+            200,
+            text='<informationTable xmlns="urn:t"><infoTable><nameOfIssuer>APPLE INC</nameOfIssuer><cusip>037833100</cusip><value>20000</value><shrsOrPrnAmt><sshPrnamt>100</sshPrnamt></shrsOrPrnAmt></infoTable></informationTable>',
+        )
+
+    cache = Cache(tmp_path / "cache.sqlite3", httpx.MockTransport(handler))
+    out = p1.query(cache, cfg, "NVDA", "berkshire_diff")
+    assert out["rows"][0]["变动类型"] == "增持"
+    assert out["rows"][0]["股数变动"] == 20
+    assert out["rows"][0]["本期截止"] == "2026-09-30"
+    assert out["rows"][0]["上期截止"] == "2026-06-30"
+
+
 def test_offline_degrades_to_stale_cache(tmp_path):
     cfg = load(tmp_path)
     calls = {"n": 0}
