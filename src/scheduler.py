@@ -1,0 +1,339 @@
+import argparse
+import json
+import logging
+import os
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from apscheduler.schedulers.background import BackgroundScheduler
+from apscheduler.schedulers.blocking import BlockingScheduler
+from apscheduler.triggers.cron import CronTrigger
+
+from src.analysis.report import generate_watchlist_report, list_reports
+from src.config import ROOT, load
+from src.providers.edgar import Edgar
+from src.providers.market import Market
+from src.storage.cache import Cache
+from src.storage.db import database
+from src.storage.watchlist import load_watchlist
+
+US_EASTERN = ZoneInfo("America/New_York")
+LOG = logging.getLogger("vdp.scheduler")
+
+JOB_SPECS = [
+    {
+        "id": "market_update",
+        "name": "行情/预期盘后更新",
+        "schedule": "周一至周五 16:30 ET",
+        "trigger": dict(day_of_week="mon-fri", hour=16, minute=30),
+        "desc": "全自选股日线增量写入 Parquet 并刷新预期缓存",
+    },
+    {
+        "id": "form4_update",
+        "name": "Form 4 高管交易增量",
+        "schedule": "周一至周五 17:00 ET",
+        "trigger": dict(day_of_week="mon-fri", hour=17, minute=0),
+        "desc": "抓取自选股最新内部人买卖申报并入库",
+    },
+    {
+        "id": "sec13f_update",
+        "name": "13F 季度持仓与变动检查",
+        "schedule": "季报窗口期（1/2/4/5/7/8/10/11 月）每日 18:00 ET",
+        "trigger": dict(month="1,2,4,5,7,8,10,11", hour=18, minute=0),
+        "desc": "检查新披露 13F 并计算跨季度增减持 diff（滞后约 45 天）",
+    },
+    {
+        "id": "earnings_calendar",
+        "name": "每周财报日历提醒",
+        "schedule": "每周一 08:30 ET",
+        "trigger": dict(day_of_week="mon", hour=8, minute=30),
+        "desc": "检查自选股近期 10-Q/10-K 披露与盈利预期更新",
+    },
+    {
+        "id": "daily_report",
+        "name": "每日中文研究报告生成",
+        "schedule": "周一至周五 17:15 ET",
+        "trigger": dict(day_of_week="mon-fri", hour=17, minute=15),
+        "desc": "输出 reports/YYYY-MM-DD_watchlist.md（带来源标注与可选 AI 摘要）",
+    },
+]
+
+
+def status_path(root=None) -> Path:
+    return Path(ROOT if root is None else root) / "data" / "automation_status.json"
+
+
+def load_status(root=None) -> dict:
+    path = status_path(root)
+    if path.is_file():
+        try:
+            data = json.loads(path.read_text(encoding="utf8"))
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    return {"jobs": {}, "updated_at": None}
+
+
+def _record_run(root, job_id, status, summary, warnings=(), extra=None):
+    data = load_status(root)
+    now = datetime.now(UTC).isoformat()
+    entry = {
+        "last_run": now,
+        "status": status,
+        "summary": summary,
+        "warnings": list(warnings)[:10],
+    }
+    if extra:
+        entry.update(extra)
+    data.setdefault("jobs", {})[job_id] = entry
+    data["updated_at"] = now
+    path = status_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf8")
+    tmp.replace(path)
+    return entry
+
+
+def _make_cache(cfg) -> Cache:
+    return Cache(cfg.root / "data" / "cache.sqlite3")
+
+
+def job_market_update(cfg=None, cache=None):
+    cfg = cfg or load()
+    cache = cache or _make_cache(cfg)
+    symbols = load_watchlist(cfg.root)
+    ok, warns = [], []
+    for sym in symbols:
+        m = Market(cfg, cache, sym)
+        try:
+            df, meta = m.prices()
+            ok.append(f"{sym}({len(df)}日/{meta.source})")
+        except Exception as exc:
+            warns.append(f"{sym} 行情失败：{exc}")
+        try:
+            m.forecasts()
+        except Exception:
+            pass
+    st = "ok" if not warns else ("partial" if ok else "error")
+    summary = f"已更新 {len(ok)}/{len(symbols)} 只自选股日线 Parquet" + (
+        f"：{', '.join(ok)}" if ok else ""
+    )
+    return _record_run(cfg.root, "market_update", st, summary, warns)
+
+
+def job_form4_update(cfg=None, cache=None):
+    cfg = cfg or load()
+    cache = cache or _make_cache(cfg)
+    symbols = load_watchlist(cfg.root)
+    has_sec = bool(cfg.credentials.get("SEC_USER_AGENT"))
+    ok, warns = [], []
+    for sym in symbols:
+        ed = Edgar(cfg, cache, sym)
+        try:
+            if has_sec:
+                df, _ = ed.form4()
+                ok.append(f"{sym}(SEC:{len(df)}条)")
+            else:
+                df, _ = ed.insiders()
+                ok.append(f"{sym}(Finviz:{len(df)}条)")
+        except Exception as exc:
+            warns.append(f"{sym} Form 4 失败：{exc}")
+    st = "ok" if not warns else ("partial" if ok else "error")
+    summary = f"已检查 {len(ok)}/{len(symbols)} 只自选股高管交易"
+    return _record_run(cfg.root, "form4_update", st, summary, warns)
+
+
+def job_sec13f_update(cfg=None, cache=None):
+    cfg = cfg or load()
+    cache = cache or _make_cache(cfg)
+    symbols = load_watchlist(cfg.root)
+    has_sec = bool(cfg.credentials.get("SEC_USER_AGENT"))
+    ok, warns = [], []
+    if has_sec:
+        try:
+            df, _ = Edgar(cfg, cache, symbols[0]).berkshire_diff()
+            moved = df[df["变动类型"] != "不变"]
+            ok.append(f"伯克希尔13F变动({len(moved)}项)")
+        except Exception as exc:
+            warns.append(f"伯克希尔 13F diff 失败：{exc}")
+    for sym in symbols:
+        try:
+            df, _ = Market(cfg, cache, sym).holders()
+            ok.append(f"{sym}({len(df)}家)")
+        except Exception as exc:
+            warns.append(f"{sym} 13F：{exc}")
+    st = "ok" if ok and not warns else ("partial" if ok else "error")
+    summary = (
+        f"完成 13F 检查（{', '.join(ok)}）" if ok else "本次无可用 13F 更新"
+    )
+    return _record_run(cfg.root, "sec13f_update", st, summary, warns)
+
+
+def job_earnings_calendar(cfg=None, cache=None):
+    cfg = cfg or load()
+    cache = cache or _make_cache(cfg)
+    symbols = load_watchlist(cfg.root)
+    has_sec = bool(cfg.credentials.get("SEC_USER_AGENT"))
+    notes, warns = [], []
+    for sym in symbols:
+        ed = Edgar(cfg, cache, sym)
+        if has_sec:
+            try:
+                df, _ = ed.filings()
+                latest = df.iloc[0]
+                notes.append(f"{sym} 最近 {latest['表单']} ({latest['披露日期']})")
+                continue
+            except Exception as exc:
+                warns.append(f"{sym} SEC 申报查询失败：{exc}")
+        try:
+            df, _ = ed.forecasts()
+            years = ", ".join(str(x) for x in df["预测财年"].tolist()[:2])
+            notes.append(f"{sym} 预期财年 {years}")
+        except Exception as exc:
+            warns.append(f"{sym} 财报预期检查失败：{exc}")
+    st = "ok" if notes and not warns else ("partial" if notes else "error")
+    summary = "；".join(notes) if notes else "未获取到财报提醒"
+    return _record_run(cfg.root, "earnings_calendar", st, summary, warns)
+
+
+def job_daily_report(cfg=None, cache=None, *, include_ai=True):
+    cfg = cfg or load()
+    cache = cache or _make_cache(cfg)
+    res = generate_watchlist_report(cache, cfg, include_ai=include_ai)
+    summary = (
+        f"已生成 {res.path.name}（{len(res.symbols)} 只标的，"
+        f"{len(res.sources)} 项来源标注，AI 状态：{res.ai_status}）"
+    )
+    st = "ok" if not res.warnings else "partial"
+    return _record_run(
+        cfg.root,
+        "daily_report",
+        st,
+        summary,
+        res.warnings,
+        extra={"report": res.path.name, "ai_status": res.ai_status},
+    )
+
+
+JOB_FUNCS = {
+    "market_update": job_market_update,
+    "form4_update": job_form4_update,
+    "sec13f_update": job_sec13f_update,
+    "earnings_calendar": job_earnings_calendar,
+    "daily_report": job_daily_report,
+}
+
+
+def build_scheduler(cfg=None, *, background=False, include_ai=True):
+    cfg = cfg or load()
+    cls = BackgroundScheduler if background else BlockingScheduler
+    sched = cls(timezone=US_EASTERN)
+    for spec in JOB_SPECS:
+        jid = spec["id"]
+        fn = JOB_FUNCS[jid]
+        kwargs = {"cfg": cfg}
+        if jid == "daily_report":
+            kwargs["include_ai"] = include_ai
+        sched.add_job(
+            fn,
+            trigger=CronTrigger(timezone=US_EASTERN, **spec["trigger"]),
+            id=jid,
+            name=spec["name"],
+            kwargs=kwargs,
+            replace_existing=True,
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=3600,
+        )
+    return sched
+
+
+def automation_snapshot(root=None):
+    base = ROOT if root is None else Path(root)
+    state = load_status(base)
+    jobs = []
+    for spec in JOB_SPECS:
+        rec = state.get("jobs", {}).get(spec["id"], {})
+        jobs.append(
+            {
+                "id": spec["id"],
+                "name": spec["name"],
+                "schedule": spec["schedule"],
+                "desc": spec["desc"],
+                "last_run": rec.get("last_run"),
+                "status": rec.get("status", "idle"),
+                "summary": rec.get("summary", "尚未运行"),
+                "warnings": rec.get("warnings", []),
+            }
+        )
+    return {
+        "timezone": "America/New_York (美东时间)",
+        "watchlist": load_watchlist(base),
+        "jobs": jobs,
+        "reports": list_reports(base)[:14],
+        "updated_at": state.get("updated_at"),
+    }
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="美股投研终端 P4 自动化调度器")
+    parser.add_argument("--list", action="store_true", help="查看所有定时任务配置与最近状态")
+    parser.add_argument("--run-now", action="store_true", help="立即执行一次盘后全流程（行情+Form4+日报）")
+    parser.add_argument("--job", choices=list(JOB_FUNCS), help="立即执行单个指定任务")
+    parser.add_argument("--no-ai", action="store_true", help="生成日报时不调用 Ollama AI 摘要")
+    args = parser.parse_args(argv)
+
+    os.environ.setdefault("MPLCONFIGDIR", str(ROOT / "data/mpl"))
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+    cfg = load()
+    with database(cfg.db):
+        pass
+
+    if args.list:
+        snap = automation_snapshot(cfg.root)
+        print(f"自选股：{', '.join(snap['watchlist'])} | 时区：{snap['timezone']}")
+        for j in snap["jobs"]:
+            print(f"- [{j['id']}] {j['name']} | {j['schedule']} | 状态={j['status']} | {j['summary']}")
+        return 0
+
+    include_ai = not args.no_ai
+    cache = _make_cache(cfg)
+
+    if args.job:
+        fn = JOB_FUNCS[args.job]
+        kwargs = {"cfg": cfg, "cache": cache}
+        if args.job == "daily_report":
+            kwargs["include_ai"] = include_ai
+        entry = fn(**kwargs)
+        print(json.dumps(entry, ensure_ascii=False, indent=2))
+        return 0
+
+    if args.run_now:
+        print("▶ 1/3 更新自选股日线行情...", flush=True)
+        r1 = job_market_update(cfg, cache)
+        print("  ", r1["summary"], flush=True)
+        print("▶ 2/3 检查自选股 Form 4 高管交易...", flush=True)
+        r2 = job_form4_update(cfg, cache)
+        print("  ", r2["summary"], flush=True)
+        print("▶ 3/3 生成今日中文研究报告...", flush=True)
+        r3 = job_daily_report(cfg, cache, include_ai=include_ai)
+        print("  ", r3["summary"], flush=True)
+        return 0
+
+    sched = build_scheduler(cfg, background=False, include_ai=include_ai)
+    print("P4 美股投研自动化调度器已启动（美东时间 America/New_York，按 Ctrl+C 停止）", flush=True)
+    for spec in JOB_SPECS:
+        print(f"  · {spec['name']}: {spec['schedule']}", flush=True)
+    try:
+        sched.start()
+    except (KeyboardInterrupt, SystemExit):
+        print("\n调度器已安全停止。", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

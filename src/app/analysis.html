@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>投研终端 · 五页分析工作台</title>
+<link rel="stylesheet" href="/style.css"><link rel="stylesheet" href="/analysis.css">
+<script defer src="/charts.js"></script><script defer src="/analysis.js"></script>
+</head><body>
+<header class="sticky-header">
+  <div class="wrap top analysis-top">
+    <a id="brandHome" class="brand" href="/" title="返回首页查询股票与配置密钥"><i>▥</i> 美股投研终端</a>
+    <nav id="modules" class="top-pages" aria-label="五页快速切换"></nav>
+    <div class="top-right">
+      <button type="button" id="autoBtn" class="key-trigger">日报与定时</button>
+      <button type="button" id="keyBtn" class="key-trigger">密钥配置</button>
+      <span class="local">● 本机运行</span>
+    </div>
+  </div>
+</header>
+<main class="wrap">
+  <section id="context" aria-label="页面上下文与参数">
+    <div class="context-head">
+      <div class="subject-row">
+        <button type="button" id="symbolBadge" class="symbol-badge symbol-switcher" title="点击快速切换股票或管理自选股">NVDA ▾</button>
+        <span id="portfolioBadge" class="symbol-badge portfolio-badge" hidden>多标的组合</span>
+        <h1 id="subject"></h1>
+        <button type="button" id="watchToggle" class="watch-mini" title="将当前标的加入或移出本地自选股">+ 自选</button>
+      </div>
+      <p id="period"></p>
+    </div>
+    <div class="context-actions">
+      <form id="params"></form>
+      <button type="button" id="refreshBtn" class="ghost-btn" title="忽略页面缓存并重新拉取当前页数据">刷新</button>
+    </div>
+  </section>
+
+  <nav id="subnav" class="subnav" aria-label="页内分区跳转" hidden></nav>
+  <div id="message2" role="status" aria-live="polite"></div>
+
+  <div id="workspace" hidden>
+    <section id="takeaway" class="takeaway" aria-label="核心结论与现实提示"></section>
+    <div id="sections"></div>
+    <section class="basis" aria-label="计算口径与数据溯源">
+      <div class="basis-head">
+        <div>
+          <h3>计算口径与现实假设</h3>
+          <p class="basis-sub">每项结论均由本地确定性公式或原始申报解析生成，不含预测性编造</p>
+        </div>
+        <span id="computedAt" class="computed-badge"></span>
+      </div>
+      <div id="methodology" class="method-grid"></div>
+      <div class="refs-wrap">
+        <span class="refs-label">数据溯源</span>
+        <div id="refs"></div>
+      </div>
+    </section>
+  </div>
+
+  <footer>仅供个人研究，不构成投资建议。回测收益不代表未来收益。行情可能延迟，13F 存在约 45 天披露滞后，缺失值显示为 —。</footer>
+</main>
+
+<dialog id="switchDialog" class="key-dialog switch-dialog" aria-labelledby="switchDialogTitle">
+  <div class="dialog-head">
+    <div>
+      <h2 id="switchDialogTitle">快速切换股票</h2>
+      <p>支持输入代码、中英文名或拼写容错，也可从下方自选股一键切换</p>
+    </div>
+    <button type="button" id="switchClose" class="ghost-btn" aria-label="关闭">关闭</button>
+  </div>
+  <form id="tickerForm" class="switch-form">
+    <div class="suggest-anchor">
+      <div class="ticker-input-wrap">
+        <span class="ticker-prefix">US</span>
+        <input id="ticker" aria-label="美股代码或中英文名称" value="NVDA" maxlength="40" placeholder="代码 / 英伟达 / Apple" required autocomplete="off" spellcheck="false">
+      </div>
+      <div id="tickerSuggest" class="suggest-box" hidden></div>
+    </div>
+    <button class="main" type="submit">切换</button>
+  </form>
+  <div class="quick-tickers switch-watchlist" id="watchlistBar" aria-label="本地自选股"></div>
+  <div class="switch-foot">
+    <a id="goHomeLink" href="/">返回首页查股与密钥配置 →</a>
+  </div>
+</dialog>
+
+<dialog id="autoDialog" class="key-dialog auto-dialog" aria-labelledby="autoDialogTitle">
+  <div class="dialog-head">
+    <div>
+      <h2 id="autoDialogTitle">P4 自动化定时与每日研究报告</h2>
+      <p id="autoMeta">美东交易日盘后自动更新自选股行情、高管交易并输出 Markdown 日报</p>
+    </div>
+    <button type="button" id="autoClose" class="ghost-btn" aria-label="关闭">关闭</button>
+  </div>
+  <div class="auto-actions">
+    <button type="button" id="genReportBtn" class="main">立即生成今日日报</button>
+    <label class="auto-check"><input type="checkbox" id="autoIncludeAi" checked> 附带 Ollama AI 摘要（未配 Key 自动降级）</label>
+  </div>
+  <p id="autoMsg" role="status"></p>
+  <div id="autoJobs" class="auto-jobs"></div>
+  <div class="auto-reports-wrap">
+    <h3>已生成日报（reports/）</h3>
+    <div id="autoReports" class="auto-reports"></div>
+    <pre id="reportPreview" class="report-preview" hidden></pre>
+  </div>
+</dialog>
+
+<dialog id="keyDialog" class="key-dialog" aria-labelledby="keyDialogTitle">
+  <div class="dialog-head">
+    <div>
+      <h2 id="keyDialogTitle">数据源密钥配置</h2>
+      <p>公开行情/财报/回测免 Key 可用；留空保留原值，仅存于本机 .env</p>
+    </div>
+    <button type="button" id="keyClose" class="ghost-btn" aria-label="关闭">关闭</button>
+  </div>
+  <form id="keyForm" autocomplete="off">
+    <div id="keyInputs"></div>
+    <div class="dialog-foot">
+      <p id="keyMsg" role="status"></p>
+      <button class="main" type="submit">保存到本机 .env</button>
+    </div>
+  </form>
+</dialog>
+</body></html>

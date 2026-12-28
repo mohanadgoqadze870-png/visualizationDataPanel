@@ -1,0 +1,166 @@
+import json
+import re
+from datetime import datetime, UTC
+import pandas as pd
+from src.config import ROOT
+from src.providers.market import Market
+from src.storage.cache import Unavailable
+from . import valuation, peers, sentiment, macro, backtest, portfolio
+
+
+def ticker(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Z][A-Z0-9.-]{0,9}", value):
+        raise Unavailable("股票代码格式不正确")
+    return value
+
+
+def analyze(cache, cfg, params):
+    symbol = ticker(params.get("symbol", "NVDA"))
+    module = params.get("module")
+    market = Market(cfg, cache, symbol)
+    sources = []
+    warnings = []
+
+    def add(meta, label):
+        sources.append(
+            dict(
+                name=meta.source,
+                at=meta.fetched_at.isoformat(),
+                url=meta.endpoint,
+                stale=meta.stale,
+                label=label,
+                note=meta.license_note,
+            )
+        )
+        if meta.stale:
+            warnings.append(label + " 使用过期缓存")
+
+    def price(s, adjusted=True):
+        frame, meta = Market(cfg, cache, s).prices()
+        add(meta, s + " 日线")
+        if meta.source != "Yahoo Finance":
+            warnings.append("Yahoo 不可用，采用 Stock Analysis 日线")
+        col = "复权收盘" if adjusted else "收盘"
+        frame = frame.set_index("日期")
+        values = pd.to_numeric(frame[col], errors="coerce")
+        values.index = pd.to_datetime(values.index)
+        values = values[~values.index.duplicated()].sort_index()
+        if values.empty or (values <= 0).any() or values.isna().any():
+            raise Unavailable(s + " 的" + col + "不完整，无法继续")
+        return values.rename(s)
+
+    def stats(s):
+        values, meta = peers.statistics(Market(cfg, cache, ticker(s)))
+        add(meta, s + " 财务指标")
+        return values
+
+    if module == "valuation":
+        inputs = [
+            float(params.get(k, v))
+            for k, v in (("growth", 8), ("discount", 10), ("terminal", 2.5))
+        ]
+        values = stats(symbol)
+        historical = price(symbol, False)
+        result = valuation.dcf(values["fcf"], *inputs)
+        result.update(
+            values,
+            close=float(historical.iloc[-1]),
+            date=str(historical.index[-1].date()),
+            assumptions=inputs,
+        )
+    elif module == "peers":
+        frame, meta = market.peers()
+        add(meta, "同业名单")
+        rows = [stats(symbol)]
+        for s in frame["同业代码"].head(3):
+            try:
+                rows.append(stats(s))
+            except (Unavailable, ValueError, IndexError, AttributeError):
+                warnings.append(s + " 指标暂不可用")
+        if len(rows) < 2:
+            raise Unavailable("当前没有可用同业数据")
+        result = dict(rows=rows, median=peers.benchmark(rows[1:]))
+    elif module == "sentiment":
+        frame, meta = market.news()
+        add(meta, symbol + " 英文新闻")
+        rows = frame.drop_duplicates(subset=["新闻标题"]).to_dict("records")
+        tags = sentiment.classify([r["新闻标题"] for r in rows])
+        zh_path = ROOT / "data/news_zh.json"
+        try:
+            zh_map = json.loads(zh_path.read_text()) if zh_path.exists() else {}
+        except Exception:
+            zh_map = {}
+        for row, (label, confidence) in zip(rows, tags, strict=True):
+            row.update(label=label, confidence=confidence * 100)
+            if zh_map.get(row["新闻标题"]):
+                row["zh"] = zh_map[row["新闻标题"]]
+        result = dict(
+            rows=rows,
+            counts={lbl: sum(x[0] == lbl for x in tags) for lbl in sentiment.LABELS},
+        )
+    elif module == "macro":
+        series = []
+        for key in macro.LABELS:
+            try:
+                data, meta = macro.series_data(market, key)
+                add(meta, key)
+                series.append(data)
+            except (Unavailable, KeyError, ValueError, IndexError):
+                warnings.append(key + " 暂不可用")
+        if not series:
+            raise Unavailable("未能读取 FRED 公开数据，请稍后重试")
+        result = dict(series=series)
+    elif module == "backtest":
+        pair = params.get("window", "5/15")
+        if pair not in ("3/10", "5/15", "10/20"):
+            raise Unavailable("请选择可用的均线组合")
+        try:
+            fee_bps = float(params.get("fee_bps", 0))
+        except (TypeError, ValueError):
+            raise Unavailable("交易成本参数格式不正确")
+        result = backtest.simulate(price(symbol), *map(int, pair.split("/")), fee_bps=fee_bps)
+    elif module == "portfolio":
+        symbols = list(
+            dict.fromkeys(
+                ticker(t.strip().upper())
+                for t in params.get("symbols", "NVDA,AAPL,MSFT").split(",")
+                if t.strip()
+            )
+        )
+        if not 2 <= len(symbols) <= 6:
+            raise Unavailable("请输入 2–6 个不同股票代码，用逗号分开")
+        valid_series = []
+        for s in symbols:
+            try:
+                ser = price(s)
+                if len(ser) < 21:
+                    warnings.append(f"已跳过 {s}（可用交易日仅 {len(ser)} 天，少于 21 天）")
+                    continue
+                if ser.pct_change(fill_method=None).dropna().std() < 1e-9:
+                    warnings.append(f"已跳过 {s}（区间内无价格波动）")
+                    continue
+                valid_series.append(ser)
+            except Unavailable as exc:
+                warnings.append(f"已跳过 {s}（{exc}）")
+        if len(valid_series) < 2:
+            raise Unavailable("有效行情标的不足 2 只，无法计算组合风险")
+        # Drop shortest outlier series if intersection drops below 21 trading days
+        while len(valid_series) > 2:
+            panel = pd.concat(valid_series, axis=1).dropna()
+            if len(panel) >= 21:
+                break
+            shortest = min(valid_series, key=len)
+            warnings.append(f"已剔除 {shortest.name}（与其他标的共同交易日不足 21 天）")
+            valid_series.remove(shortest)
+        panel = pd.concat(valid_series, axis=1)
+        result = portfolio.risk(panel, params.get("method", "risk"))
+    else:
+        raise Unavailable("未知模块")
+    return dict(
+        symbol=symbol,
+        module=module,
+        data=result,
+        sources=sources,
+        warnings=list(dict.fromkeys(warnings)),
+        computed=datetime.now(UTC).isoformat(),
+    )

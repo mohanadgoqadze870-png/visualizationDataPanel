@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>美股投研终端</title>
+<link rel="stylesheet" href="/style.css">
+<script defer src="/app.js"></script>
+</head>
+<body>
+<header>
+  <div class="wrap top home-top">
+    <a class="brand" href="/"><i>▥</i> 美股投研终端</a>
+    <span class="local">● 本机运行</span>
+  </div>
+</header>
+<main class="wrap home-main">
+  <section class="home-hero">
+    <small>LOCAL EQUITY RESEARCH TERMINAL</small>
+    <h1>输入美股代码与密钥，选择投研模块</h1>
+    <p class="home-sub">填写股票代码或保存密钥后，将弹出五页投研目录供直接切入</p>
+  </section>
+
+  <div class="home-grid">
+    <section class="home-card entry-card" aria-label="股票代码入口">
+      <div class="card-head">
+        <div>
+          <h2>1. 输入股票代码</h2>
+          <p>支持全部美股代码；公开行情、财报与回测免 Key 可直接使用</p>
+        </div>
+        <span class="tag ok">免 Key 可用</span>
+      </div>
+
+      <form id="lookup" class="entry-form">
+        <div class="suggest-anchor">
+          <div class="entry-input-wrap">
+            <span class="entry-prefix">US</span>
+            <input aria-label="美股代码或中英文名称" id="symbol" value="NVDA" maxlength="40" placeholder="代码或中英文名，如 NVDA / 英伟达" spellcheck="false" autocomplete="off" required>
+          </div>
+          <div id="symbolSuggest" class="suggest-box" hidden></div>
+        </div>
+        <button class="main" type="submit">选择分析页面 →</button>
+      </form>
+
+      <div class="home-watchlist" id="homeWatchlist" aria-label="自选股"></div>
+      <p class="entry-hint">提示：点击「选择分析页面」或按回车会弹出五页目录；若已配置好密钥也可随时从这里进入。</p>
+    </section>
+
+    <aside class="home-card key-card" id="settings" aria-label="API 密钥配置">
+      <div class="card-head">
+        <div>
+          <h2>2. 填写数据源密钥</h2>
+          <p>按需选填，留空保留原值；保存后自动弹出五页目录</p>
+        </div>
+        <span id="keySummary" class="tag">检查中…</span>
+      </div>
+      <form id="credentials" autocomplete="off">
+        <div id="inputs"></div>
+        <button class="main full" type="submit">保存密钥并打开目录</button>
+        <p id="message" role="status"></p>
+        <p class="foot">仅保存在项目目录 `.env` 文件（权限 `0600`，未加密），不回显、不上传第三方。</p>
+      </form>
+    </aside>
+  </div>
+
+  <footer>仅供个人研究，不构成投资建议。回测收益不代表未来收益。行情可能延迟，13F 存在约 45 天披露滞后。</footer>
+</main>
+
+<dialog id="dirDialog" class="dir-dialog" aria-labelledby="dirTitle">
+  <div class="dialog-head">
+    <div>
+      <div class="dir-badge-row">
+        <span id="dirSymbolBadge" class="dir-symbol">NVDA</span>
+        <span id="dirKeyBadge" class="tag ok">密钥检查中</span>
+      </div>
+      <h2 id="dirTitle">选择要进入的投研页面</h2>
+      <p id="dirSubtitle">进入任意页面后，仍可通过顶部导航栏随时一键切换其他页面（支持快捷键 1–5）</p>
+    </div>
+    <button type="button" id="dirClose" class="dir-close" aria-label="关闭目录">关闭</button>
+  </div>
+  <div class="dir-list" id="dirList"></div>
+</dialog>
+</body>
+</html>

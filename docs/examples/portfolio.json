@@ -1,0 +1,77 @@
+{
+  "symbol": "NVDA",
+  "module": "portfolio",
+  "data": {
+    "symbols": [
+      "NVDA",
+      "AAPL",
+      "MSFT"
+    ],
+    "weights": [
+      13.996424878548257,
+      52.36459355651757,
+      33.63898156493417
+    ],
+    "corr": [
+      [
+        1.0,
+        0.2541,
+        0.3239
+      ],
+      [
+        0.2541,
+        1.0,
+        0.6538
+      ],
+      [
+        0.3239,
+        0.6538,
+        1.0
+      ]
+    ],
+    "vol": 29.407855278345394,
+    "individual": [
+      98.99260449568098,
+      23.406736323850588,
+      35.20443295174183
+    ],
+    "contribution": [
+      33.3326892306265,
+      33.332955648279984,
+      33.334355121093516
+    ],
+    "samples": 49,
+    "start": "2026-10-15",
+    "end": "2026-12-24"
+  },
+  "sources": [
+    {
+      "name": "Stock Analysis",
+      "at": "2026-12-28T02:08:10.764658+00:00",
+      "url": "https://stockanalysis.com/stocks/nvda/history/",
+      "stale": false,
+      "label": "NVDA 日线",
+      "note": "公开页面，可能延迟，仅供研究"
+    },
+    {
+      "name": "Stock Analysis",
+      "at": "2026-12-28T02:08:16.979656+00:00",
+      "url": "https://stockanalysis.com/stocks/aapl/history/",
+      "stale": false,
+      "label": "AAPL 日线",
+      "note": "公开页面，可能延迟，仅供研究"
+    },
+    {
+      "name": "Stock Analysis",
+      "at": "2026-12-28T02:29:16.260345+00:00",
+      "url": "https://stockanalysis.com/stocks/msft/history/",
+      "stale": false,
+      "label": "MSFT 日线",
+      "note": "公开页面，可能延迟，仅供研究"
+    }
+  ],
+  "warnings": [
+    "Yahoo 不可用，采用 Stock Analysis 日线"
+  ],
+  "computed": "2026-12-28T02:32:31.894273+00:00"
+}

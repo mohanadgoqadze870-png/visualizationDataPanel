@@ -1,0 +1,341 @@
+import json
+import re
+from datetime import UTC, datetime, timedelta
+from urllib.parse import urljoin
+from uuid import uuid4
+
+import pandas as pd
+from bs4 import BeautifulSoup
+
+from src.storage.cache import Unavailable
+
+
+def result(packet, rows, warning=""):
+    _, meta, state, error = packet
+    if not rows:
+        raise Unavailable("来源未返回可识别的记录")
+    df = pd.DataFrame(rows)
+    df.attrs.update(state=state, warning=" · ".join(filter(None, [warning, error])))
+    return df, meta
+
+
+def cells(table):
+    return [
+        [cell.get_text(" ", strip=True) for cell in row.select("th,td")]
+        for row in table.select("tr")
+    ]
+
+
+def html(packet):
+    return BeautifulSoup(packet[0].decode("utf8", "replace"), "html.parser")
+
+
+class Market:
+    def __init__(self, cfg, cache, symbol):
+        self.cfg, self.cache, self.symbol = cfg, cache, symbol
+
+    def get(self, *args, **kwargs):
+        return self.cache.get(self.cfg, *args, **kwargs)
+
+    def stock(self, page):
+        return self.get(
+            "Stock Analysis",
+            f"https://stockanalysis.com/stocks/{self.symbol.lower()}/{page}/",
+            3600 * 6,
+            valid=lambda r: "<table" in r.text,
+            note="公开页面，可能延迟，仅供研究",
+        )
+
+    def yahoo(self):
+        packet = self.get(
+            "Yahoo Finance",
+            f"https://query1.finance.yahoo.com/v8/finance/chart/{self.symbol}",
+            1800,
+            params={"range": "3mo", "interval": "1d"},
+            note="非官方接口，可能延迟",
+            valid=lambda r: bool(r.json()["chart"]["result"][0]["timestamp"]),
+        )
+        data = json.loads(packet[0])["chart"]["result"][0]
+        q = data["indicators"]["quote"][0]
+        adj = data["indicators"].get("adjclose", [{}])[0].get("adjclose")
+        rows = []
+        for i, stamp in enumerate(data["timestamp"]):
+            if q["close"][i] is None:
+                continue
+            rows.append(
+                {
+                    "日期": datetime.fromtimestamp(stamp, UTC).date().isoformat(),
+                    "收盘": round(q["close"][i], 4),
+                    "复权收盘": round(adj[i], 4) if adj and adj[i] != None else None,
+                    "成交量": q["volume"][i],
+                    "开盘": q["open"][i],
+                    "最高": q["high"][i],
+                    "最低": q["low"][i],
+                }
+            )
+        return result(packet, rows[::-1])
+
+    def prices(self):
+        try:
+            df, meta = self.yahoo()
+        except (Unavailable, KeyError, TypeError, IndexError, ValueError) as e:
+            packet = self.stock("history")
+            rows = []
+            table = cells(html(packet).select_one("table"))
+            if table[0][:6] != ["Date", "Open", "High", "Low", "Close", "Adj. Close"]:
+                raise Unavailable("历史行情表结构变化")
+            for row in table[1:]:
+                if len(row) != 8:
+                    continue
+                try:
+                    date = datetime.strptime(row[0], "%b %d, %Y").date().isoformat()
+                    nums = [
+                        float(v.replace(",", "")) if v not in ("-", "N/A") else None
+                        for v in row[1:6]
+                    ]
+                    rows.append(
+                        dict(
+                            zip(
+                                [
+                                    "日期",
+                                    "收盘",
+                                    "复权收盘",
+                                    "成交量",
+                                    "开盘",
+                                    "最高",
+                                    "最低",
+                                ],
+                                [
+                                    date,
+                                    nums[3],
+                                    nums[4],
+                                    int(row[7].replace(",", "")),
+                                    *nums[:3],
+                                ],
+                            )
+                        )
+                    )
+                except ValueError:
+                    continue
+            df, meta = result(
+                packet,
+                rows,
+                "Yahoo 暂不可用，使用备用日线"
+                + (" · " + str(e) if isinstance(e, Unavailable) else ""),
+            )
+        folder = self.cfg.root / "data/parquet"
+        folder.mkdir(parents=True, exist_ok=True)
+        tmp = folder / str(uuid4())
+        df.to_parquet(tmp, index=False)
+        tmp.replace(folder / f"{self.symbol}.parquet")
+        return df, meta
+
+    def financials(self):
+        packet = self.stock("financials")
+        soup = html(packet)
+        if "millions usd" not in soup.get_text(" ", strip=True).lower():
+            raise Unavailable("未确认报表币种和单位")
+        table = cells(soup.select_one("table"))
+        rows = []
+        for i, year in enumerate(table[0][1:], 1):
+            if not year.startswith(("FY ", "TTM")):
+                continue
+            row = {"财年": year}
+            for key, name in [
+                ("Revenue", "营收（百万美元）"),
+                ("Net Income", "净利（百万美元）"),
+                ("Earnings Per Share", "EPS（美元）"),
+            ]:
+                v = next(
+                    (
+                        t[i]
+                        for t in table
+                        if len(t) > i
+                        and t[0]
+                        in (key, key + " " + key + " Growth", key + " EPS Growth")
+                    ),
+                    None,
+                )
+                row[name] = v if v not in ("-", "Pro") else None
+            if any(list(row.values())[1:]):
+                rows.append(row)
+        return result(packet, rows)
+
+    def forecasts(self):
+        packet = self.stock("forecast")
+        rows = {}
+        for t in html(packet).select("table"):
+            grid = cells(t)
+            if not grid or not grid[0] or grid[0][0] not in ("EPS", "Revenue"):
+                continue
+            metric = {"EPS": "平均 EPS", "Revenue": "平均营收"}[grid[0][0]]
+            for r in grid[1:]:
+                if not r or r[0] != "Avg":
+                    continue
+                for year, val in zip(grid[0][1:], r[1:]):
+                    if val not in ("", "-", "Pro", "Upgrade") and re.search(r"\d", val):
+                        rows.setdefault(year, {"预测财年": year})[metric] = val
+        return result(
+            packet,
+            list(rows.values()),
+            "分析师预期，非实际业绩。B 表示十亿，M 表示百万。",
+        )
+
+    def finviz(self):
+        return self.get(
+            "Finviz",
+            "https://finviz.com/stock",
+            3600,
+            params={"t": self.symbol},
+            note="公开页面，仅供研究，非实时",
+            valid=lambda r: "snapshot-table" in r.text,
+        )
+
+    def peers(self):
+        packet = self.finviz()
+        tag = html(packet).find("a", string="Peers")
+        if not tag or "t=" not in tag["href"]:
+            raise Unavailable("页面未提供同业列表")
+        return result(
+            packet,
+            [
+                {"同业代码": v}
+                for v in tag["href"].split("t=")[1].split(",")
+                if v != self.symbol
+            ],
+        )
+
+    def news(self):
+        packet = self.finviz()
+        rows = []
+        for a in html(packet).select("#news-table a.tab-link-news")[:30]:
+            rows.append(
+                {
+                    "新闻标题": a.get_text(" ", strip=True),
+                    "原文": urljoin(packet[1].endpoint, a["href"]),
+                }
+            )
+        return result(packet, rows)
+
+    def insiders(self):
+        packet = self.finviz()
+        rows = []
+        for tr in html(packet).select("tr.fv-insider-row"):
+            t = [x.get_text(" ", strip=True) for x in tr.select("td")]
+            if len(t) < 9:
+                continue
+            a = tr.select_one('a[href*="sec.gov/Archives/"]')
+            if not a or "xslF345" not in a["href"] or "Proposed" in t[3]:
+                continue
+            rows.append(
+                {
+                    "日期": t[2],
+                    "姓名": t[0],
+                    "交易": t[3],
+                    "股数": t[5],
+                    "每股美元": t[4],
+                    "身份": t[1],
+                    "申报": a["href"].replace("http:", "https:"),
+                }
+            )
+        return result(packet, rows, "Form 4 摘录，排除拟售公告。仅涵盖页面列出的记录。")
+
+    def resolve_cusip(self):
+        known = {"NVDA": "67066G104", "AAPL": "037833100"}
+        if self.symbol in known:
+            return known[self.symbol]
+        packet = self.get(
+            "13F.info",
+            "https://13f.info/search",
+            86400 * 7,
+            params={"q": self.symbol},
+            valid=lambda r: "13f.info" in r.text.lower() or "/cusip/" in r.text,
+            note="公开检索页，用于解析普通股 CUSIP",
+        )
+        prefix = f"{self.symbol} - "
+        for a in html(packet).select('a[href*="/cusip/"]'):
+            href = (a.get("href") or "").strip()
+            text = a.get_text(" ", strip=True)
+            m = re.search(r"/cusip/([A-Za-z0-9]{9})$", href)
+            if not m:
+                continue
+            if text.upper().startswith(prefix) and " - OPTION" not in text.upper():
+                return m.group(1).upper()
+        raise Unavailable(f"未在 13F.info 检索到 {self.symbol} 的普通股 CUSIP")
+
+    def holders(self):
+        cusip = self.resolve_cusip()
+        d = datetime.now(UTC).date() - timedelta(days=46)
+        q = (d.month - 1) // 3
+        year = d.year if q else d.year - 1
+        url = f"https://13f.info/data/cusip/{cusip}/{year}/{q or 4}"
+        packet = self.get(
+            "13F.info",
+            url,
+            86400,
+            params={"options": "exclude"},
+            valid=lambda r: bool(r.json()["data"]),
+            note="按季度汇总，不含期权，披露约滞后 45 天",
+        )
+        rows = [
+            {"报告期末": r[1][0], "机构": r[0][0], "股数": r[3], "市值（千美元）": r[2]}
+            for r in json.loads(packet[0])["data"]
+            if r[0][2] == cusip and r[4] is None
+        ]
+        return result(packet, rows[:50], "按来源顺序展示前 50 条，非当前持仓。")
+
+    def fmp(self):
+        packet = self.get(
+            "FMP",
+            "https://financialmodelingprep.com/stable/income-statement",
+            86400,
+            params={"symbol": self.symbol, "period": "annual", "limit": 5},
+            key="FMP_API_KEY",
+            valid=lambda r: (
+                isinstance(r.json(), list) and bool(r.json()) and "date" in r.json()[0]
+            ),
+            note="按 FMP 账号权限使用",
+        )
+        rows = [
+            {
+                "期末": r["date"],
+                "营收": r.get("revenue"),
+                "净利润": r.get("netIncome"),
+                "EPS": r.get("eps"),
+                "币种": r.get("reportedCurrency"),
+            }
+            for r in json.loads(packet[0])
+        ]
+        from src.storage.db import save_financials
+
+        save_financials(self.cfg.db, packet[1], self.symbol, rows)
+        return result(packet, rows)
+
+    def fred(self, series):
+        title = {
+            "CPIAUCSL": "美国 CPI 指数（季调）",
+            "FEDFUNDS": "联邦基金有效利率（%）",
+            "UNRATE": "失业率（%）",
+            "GDP": "美国名义 GDP（十亿美元，季调年率）",
+        }[series]
+        packet = self.get(
+            "FRED",
+            "https://api.stlouisfed.org/fred/series/observations",
+            21600,
+            key="FRED_API_KEY",
+            params={
+                "series_id": series,
+                "file_type": "json",
+                "limit": 12,
+                "sort_order": "desc",
+            },
+            valid=lambda r: bool(r.json()["observations"]),
+            note="FRED，按原序列许可使用",
+        )
+        return result(
+            packet,
+            [
+                {"观测期": r["date"], title: None if r["value"] == "." else r["value"]}
+                for r in json.loads(packet[0])["observations"]
+            ],
+        )

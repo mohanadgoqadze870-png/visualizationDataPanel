@@ -1,0 +1,12 @@
+.env
+.venv/
+data/
+reports/*
+!reports/.gitkeep
+models/finbert/model.onnx
+models/finbert/*.tmp
+__pycache__/
+*.pyc
+.pytest_cache/
+.DS_Store
+P0.html

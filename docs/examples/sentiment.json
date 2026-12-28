@@ -1,0 +1,23 @@
+{
+  "symbol": "NVDA",
+  "module": "sentiment",
+  "data": {
+    "counts": {
+      "正面": 8,
+      "负面": 8,
+      "中性": 14
+    }
+  },
+  "sources": [
+    {
+      "name": "Finviz",
+      "at": "2026-12-28T02:08:30.077107+00:00",
+      "url": "https://finviz.com/stock?t=NVDA",
+      "stale": false,
+      "label": "NVDA 英文新闻",
+      "note": "公开页面，仅供研究，非实时"
+    }
+  ],
+  "warnings": [],
+  "computed": "2026-12-28T02:32:32.230904+00:00"
+}

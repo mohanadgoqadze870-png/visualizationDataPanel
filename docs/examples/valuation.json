@@ -1,0 +1,60 @@
+{
+  "symbol": "NVDA",
+  "module": "valuation",
+  "data": {
+    "value": 106.31084611510141,
+    "flows": [
+      6.6744,
+      7.2083520000000005,
+      7.785020160000001,
+      8.407821772800002,
+      9.080447514624003
+    ],
+    "present": [
+      6.067636363636363,
+      5.957315702479338,
+      5.849000871525168,
+      5.742655401133802,
+      5.638243484749552
+    ],
+    "residual": 77.05599429157719,
+    "symbol": "NVDA",
+    "pe": 15.24,
+    "forward": 9.83,
+    "ps": 9.43,
+    "roe": 117.36,
+    "margin": 62.54,
+    "change": -25.04,
+    "fcf": 6.18,
+    "eps": 9.31,
+    "close": 141.83,
+    "date": "2026-12-24",
+    "assumptions": [
+      8.0,
+      10.0,
+      2.5
+    ]
+  },
+  "sources": [
+    {
+      "name": "Stock Analysis",
+      "at": "2026-12-28T02:25:39.985504+00:00",
+      "url": "https://stockanalysis.com/stocks/nvda/statistics/",
+      "stale": false,
+      "label": "NVDA 财务指标",
+      "note": "公开页面，可能延迟，仅供研究"
+    },
+    {
+      "name": "Stock Analysis",
+      "at": "2026-12-28T02:08:10.764658+00:00",
+      "url": "https://stockanalysis.com/stocks/nvda/history/",
+      "stale": false,
+      "label": "NVDA 日线",
+      "note": "公开页面，可能延迟，仅供研究"
+    }
+  ],
+  "warnings": [
+    "Yahoo 不可用，采用 Stock Analysis 日线"
+  ],
+  "computed": "2026-12-28T02:32:29.516706+00:00"
+}

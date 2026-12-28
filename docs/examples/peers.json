@@ -1,0 +1,106 @@
+{
+  "symbol": "NVDA",
+  "module": "peers",
+  "data": {
+    "rows": [
+      {
+        "symbol": "NVDA",
+        "pe": 15.24,
+        "forward": 9.83,
+        "ps": 9.43,
+        "roe": 117.36,
+        "margin": 62.54,
+        "change": -25.04,
+        "fcf": 6.18,
+        "eps": 9.31
+      },
+      {
+        "symbol": "AMD",
+        "pe": 104.28,
+        "forward": 31.9,
+        "ps": 17.54,
+        "roe": 11.96,
+        "margin": 16.77,
+        "change": 123.87,
+        "fcf": 4.26,
+        "eps": 4.61
+      },
+      {
+        "symbol": "AVGO",
+        "pe": 42.79,
+        "forward": 20.17,
+        "ps": 17.89,
+        "roe": 46.93,
+        "margin": 42.68,
+        "change": 14.04,
+        "fcf": 9.47,
+        "eps": 9.31
+      },
+      {
+        "symbol": "INTC",
+        "pe": null,
+        "forward": 40.91,
+        "ps": 5.06,
+        "roe": -9.62,
+        "margin": -20.09,
+        "change": 57.0,
+        "fcf": 0.71,
+        "eps": null
+      }
+    ],
+    "median": {
+      "pe": 73.535,
+      "forward": 31.9,
+      "ps": 17.54,
+      "roe": 11.96,
+      "margin": 16.77,
+      "change": 57.0,
+      "fcf": 4.26,
+      "eps": 6.960000000000001
+    }
+  },
+  "sources": [
+    {
+      "name": "Finviz",
+      "at": "2026-12-28T02:08:30.077107+00:00",
+      "url": "https://finviz.com/stock?t=NVDA",
+      "stale": false,
+      "label": "同业名单",
+      "note": "公开页面，仅供研究，非实时"
+    },
+    {
+      "name": "Stock Analysis",
+      "at": "2026-12-28T02:25:39.985504+00:00",
+      "url": "https://stockanalysis.com/stocks/nvda/statistics/",
+      "stale": false,
+      "label": "NVDA 财务指标",
+      "note": "公开页面，可能延迟，仅供研究"
+    },
+    {
+      "name": "Stock Analysis",
+      "at": "2026-12-28T02:25:40.735152+00:00",
+      "url": "https://stockanalysis.com/stocks/amd/statistics/",
+      "stale": false,
+      "label": "AMD 财务指标",
+      "note": "公开页面，可能延迟，仅供研究"
+    },
+    {
+      "name": "Stock Analysis",
+      "at": "2026-12-28T02:25:41.827260+00:00",
+      "url": "https://stockanalysis.com/stocks/avgo/statistics/",
+      "stale": false,
+      "label": "AVGO 财务指标",
+      "note": "公开页面，可能延迟，仅供研究"
+    },
+    {
+      "name": "Stock Analysis",
+      "at": "2026-12-28T02:25:42.915481+00:00",
+      "url": "https://stockanalysis.com/stocks/intc/statistics/",
+      "stale": false,
+      "label": "INTC 财务指标",
+      "note": "公开页面，可能延迟，仅供研究"
+    }
+  ],
+  "warnings": [],
+  "computed": "2026-12-28T02:32:32.365758+00:00"
+}

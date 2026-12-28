@@ -1,0 +1,141 @@
+import sqlite3
+import threading
+import time
+from collections import defaultdict
+from datetime import UTC, datetime
+from urllib.parse import urlencode, urlsplit
+
+import httpx
+
+from src.providers.base import SourceMeta
+
+
+class Unavailable(Exception):
+    pass
+
+
+class Cache:
+    def __init__(self, path, transport=None):
+        self.path = path
+        self.client = httpx.Client(
+            transport=transport,
+            timeout=15,
+            follow_redirects=False,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
+            },
+        )
+        self.locks = defaultdict(threading.Lock)
+        self.next = defaultdict(float)
+        self.errors = {}
+        with sqlite3.connect(path) as db:
+            db.executescript("""
+            CREATE TABLE IF NOT EXISTS responses(url TEXT PRIMARY KEY, at REAL NOT NULL, body BLOB NOT NULL);
+            CREATE TABLE IF NOT EXISTS usage(day TEXT PRIMARY KEY, n INTEGER NOT NULL);
+            """)
+
+    def get(
+        self,
+        cfg,
+        name,
+        url,
+        ttl,
+        *,
+        params=None,
+        key=None,
+        note="仅供个人研究",
+        valid=None,
+    ):
+        host = urlsplit(url).hostname
+        sec = host in ("www.sec.gov", "data.sec.gov")
+        group = "sec" if sec else host
+        params = dict(params or {})
+        public = url + ("?" + urlencode(params) if params else "")
+        headers = {}
+        if host == "fred.stlouisfed.org":
+            headers["User-Agent"] = "MarketPanel/2.0 (personal research)"
+        if sec:
+            if not cfg.credentials["SEC_USER_AGENT"]:
+                raise Unavailable("请先填写 SEC 英文名称和邮箱")
+            headers["User-Agent"] = cfg.credentials["SEC_USER_AGENT"]
+        if key:
+            expected = {
+                "FMP_API_KEY": "financialmodelingprep.com",
+                "FRED_API_KEY": "api.stlouisfed.org",
+            }[key]
+            if host != expected or not url.startswith("https://"):
+                raise Unavailable("接口地址错误")
+            if not cfg.credentials[key]:
+                raise Unavailable("请先填写 " + key)
+            params["apikey" if key == "FMP_API_KEY" else "api_key"] = cfg.credentials[
+                key
+            ]
+        with self.locks[group]:
+            with sqlite3.connect(self.path) as db:
+                old = db.execute(
+                    "SELECT at, body FROM responses WHERE url=?", (public,)
+                ).fetchone()
+
+            def pack(at, body, state, error=""):
+                meta = SourceMeta(
+                    name, datetime.fromtimestamp(at, UTC), public, note, bool(error)
+                )
+                return body, meta, state, error
+
+            if old and time.time() - old[0] < ttl:
+                return pack(*old, "缓存")
+            try:
+                until, reason = self.errors.get(public, (0, ""))
+                if time.monotonic() < until:
+                    raise Unavailable(reason)
+                for attempt in range(2):
+                    time.sleep(max(0, self.next[group] - time.monotonic()))
+                    if key == "FMP_API_KEY":
+                        day = datetime.now(UTC).date().isoformat()
+                        with sqlite3.connect(self.path) as db:
+                            db.execute("BEGIN IMMEDIATE")
+                            db.execute(
+                                "INSERT OR IGNORE INTO usage VALUES (?,0)", (day,)
+                            )
+                            if not db.execute(
+                                "UPDATE usage SET n=n+1 WHERE day=? AND n<?",
+                                (day, cfg.fmp_daily_limit),
+                            ).rowcount:
+                                raise Unavailable("已达本地 FMP 每日请求上限")
+                    self.next[group] = time.monotonic() + (
+                        1 / cfg.sec_rps if sec else 1.1
+                    )
+                    try:
+                        r = self.client.get(url, params=params, headers=headers)
+                    except httpx.HTTPError:
+                        raise Unavailable("网络异常或请求超时") from None
+                    if r.status_code == 429:
+                        self.next[group] = time.monotonic() + 1
+                        raise Unavailable("HTTP 429 限流，稍后重试")
+                    if r.status_code >= 500 and not attempt:
+                        time.sleep(1.5)
+                        continue
+                    if r.status_code != 200:
+                        raise Unavailable(f"HTTP {r.status_code}，请检查授权或数据源")
+                    break
+                if key and cfg.credentials[key].encode() in r.content:
+                    raise Unavailable("接口返回异常")
+                try:
+                    if not r.content or (valid and not valid(r)):
+                        raise ValueError
+                except (KeyError, TypeError, ValueError, IndexError):
+                    raise Unavailable(
+                        "没有可用记录，请检查接口权限或股票代码"
+                    ) from None
+                at = time.time()
+                with sqlite3.connect(self.path) as db:
+                    db.execute(
+                        "INSERT OR REPLACE INTO responses VALUES (?,?,?)",
+                        (public, at, r.content),
+                    )
+                return pack(at, r.content, "新抓取")
+            except Unavailable as exc:
+                self.errors[public] = (time.monotonic() + 90, str(exc))
+                if old:
+                    return pack(*old, "过期缓存", str(exc))
+                raise
