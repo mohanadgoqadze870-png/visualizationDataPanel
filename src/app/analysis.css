@@ -123,8 +123,8 @@ body{background:var(--canvas);font-variant-numeric:tabular-nums}
 .symbol-switcher{cursor:pointer;transition:background .14s,transform .12s}
 .symbol-switcher:hover{background:#184542;color:white;border-color:#184542}
 .portfolio-badge{background:#eef4f2;color:var(--accent);border-color:#cfe2dc;font-family:"PingFang SC",-apple-system,sans-serif;font-size:12.5px;letter-spacing:0}
-#subject{font-size:22px;line-height:1.25;letter-spacing:-.3px;color:var(--ink);margin:0}
-.watch-mini{padding:3px 9px;border-radius:7px;font-size:12px;font-weight:600;border:1px solid var(--line-strong);background:var(--surface-soft);color:var(--ink-2);height:auto}
+#subject{font-size:22px;line-height:1.25;letter-spacing:-.3px;color:var(--ink);margin:0 0 0 4px}
+.watch-mini{padding:4px 9px;border-radius:8px;font-size:12px;font-weight:600;border:1px solid var(--line-strong);background:var(--surface-soft);color:var(--ink-2);height:auto}
 .watch-mini:hover{border-color:var(--accent);color:var(--accent);background:var(--mint)}
 .watch-mini.saved{background:var(--mint);color:var(--accent);border-color:#98d3c1}
 #period{margin:6px 0 0;font-size:13px;color:var(--dim);line-height:1.5}
