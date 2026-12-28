@@ -33,7 +33,7 @@
 
 ### 1. 环境准备
 ```sh
-uv venv --python 3.11
+uv venv --python 3.12
 uv pip sync requirements.txt
 cp .env.example .env   # 按需填写 API Key（公开数据与回测免 Key 可直接使用）
 ```
