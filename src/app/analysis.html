@@ -97,7 +97,10 @@
     </div>
     <div id="autoWatchChips" class="quick-tickers auto-watch-chips"></div>
     <form id="autoWatchForm" class="auto-watch-form">
-      <input id="autoWatchInput" type="text" maxlength="80" placeholder="添加标的（支持代码/中文名/逗号批量，如 TSM, 博通, META）" autocomplete="off" spellcheck="false">
+      <div class="suggest-anchor">
+        <input id="autoWatchInput" type="text" maxlength="80" placeholder="搜索添加（代码 / 中文名 / 逗号批量，如 TSM, 博通）" autocomplete="off" spellcheck="false">
+        <div id="autoWatchSuggest" class="suggest-box" hidden></div>
+      </div>
       <button type="submit" class="ghost-btn">+ 添加到日报</button>
     </form>
   </div>

@@ -32,7 +32,8 @@ body{background:var(--canvas);font-variant-numeric:tabular-nums}
 .auto-watch-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:13px;color:var(--ink)}
 .auto-watch-chips{justify-content:flex-start}
 .auto-watch-form{display:flex;align-items:center;gap:8px}
-.auto-watch-form input{flex:1;padding:7px 11px;font-size:13px;height:36px}
+.auto-watch-form .suggest-anchor{flex:1;min-width:0}
+.auto-watch-form input{width:100%;padding:7px 11px;font-size:13px;height:36px}
 .auto-watch-form button{flex-shrink:0}
 .auto-actions{display:flex;align-items:center;flex-wrap:wrap;gap:12px;margin-bottom:10px}
 .auto-check{display:inline-flex;align-items:center;gap:6px;font-size:13px;color:var(--ink-2);cursor:pointer}
@@ -133,7 +134,8 @@ body{background:var(--canvas);font-variant-numeric:tabular-nums}
 #params label,.inline-params label{color:var(--dim);font-size:11.5px;font-weight:600;display:grid;gap:4px}
 #params input,#params select,#params button,.inline-params input,.inline-params button,.options button,.ghost-btn{padding:7px 11px;font-size:13.5px;border-radius:8px;height:36px}
 #params input[type=number],.inline-params input[type=number]{width:84px;font-family:var(--mono);font-weight:600}
-#params input[type=text]{width:205px;font-family:var(--mono);font-weight:600;text-transform:uppercase}
+#params input[type=text]{width:250px;font-family:var(--mono);font-weight:600}
+#params .suggest-anchor{position:relative}
 #params button,.inline-params button{align-self:end}
 select{border-radius:8px;font:inherit;border:1px solid var(--line-strong);background:var(--surface);color:var(--ink);cursor:pointer}
 select:focus{outline:2px solid #35ab99;outline-offset:1px}

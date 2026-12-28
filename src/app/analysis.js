@@ -1289,7 +1289,23 @@ function controls(){
   control('fee_bps','单边交易成本（费+滑点）',{'0':'0.00%（无摩擦）','5':'0.05%（低佣）','10':'0.10%（常规参考）','25':'0.25%（高冲击）'});
  }
  if(tab==='portfolio'){
-  control('symbols','标的组合（2–6 只，逗号分隔）');
+  const label=el('label','标的组合（2–6 只，支持中英文搜）');
+  const anchor=el('div','','suggest-anchor');
+  const node=el('input');
+  node.type='text';node.name='symbols';node.required=true;node.autocomplete='off';node.spellcheck=false;
+  node.placeholder='如 NVDA,AAPL,英伟达';
+  node.value=options.symbols;
+  const sBox=el('div','','suggest-box');sBox.hidden=true;
+  anchor.append(node,sBox);
+  label.append(anchor);form.append(label);
+  attachMultiSuggest(node,sBox,{
+   onPick(sym,prefixTokens){
+    const next=[...new Set([...prefixTokens,sym])];
+    node.value=next.join(',');
+    options.symbols=node.value;
+    node.focus();
+   }
+  });
   control('method','配置方法',{risk:'风险平价',hrp:'层次风险平价',equal:'等权配置'});
   const fillBtn=el('button','代入自选股','ghost-btn');
   fillBtn.type='button';
@@ -1628,6 +1644,98 @@ function attachTickerSuggest(input,box,onPick){
  };
 }
 
+function attachMultiSuggest(input,box,{onPick,excludeList=null}){
+ let items=[],active=-1,reqId=0;
+ function hide(){box.hidden=true;active=-1}
+ function parseParts(){
+  const raw=input.value.replaceAll('，',',');
+  const parts=raw.split(',');
+  const current=(parts.pop()||'').trim();
+  const prefix=parts.map(x=>x.trim().toUpperCase()).filter(valid);
+  return {prefix,current};
+ }
+ function filterExcluded(list,prefix){
+  const skip=new Set([...prefix,...(excludeList?excludeList():[])]);
+  return list.filter(it=>!skip.has(it.symbol));
+ }
+ function draw(q){
+  box.replaceChildren();
+  const head=el('div','','suggest-head');
+  head.append(el('span',q?'猜你想搜 · 代码/中英文/纠错':'热门美股速选（逗号可继续加）'),el('span','↑↓ · ↵'));
+  box.append(head);
+  if(!items.length){
+   box.append(el('div','未找到相近标的，可直接输入美股代码后用逗号分隔','suggest-empty'));
+   box.hidden=false;return;
+  }
+  const list=el('div','','suggest-list');
+  items.forEach((it,i)=>{
+   const btn=el('button','','suggest-item'+(i===active?' active':''));
+   btn.type='button';
+   const left=el('div','','suggest-left');
+   const names=el('div','','suggest-names');
+   names.append(el('span',it.zh||it.en||it.symbol,'suggest-zh'));
+   if(it.en&&it.zh)names.append(el('span',it.en,'suggest-en'));
+   left.append(el('span',it.symbol,'suggest-sym'),names);
+   const isFuzzy=String(it.reason||'').includes('猜你想搜');
+   btn.append(left,el('span',it.reason||'',isFuzzy?'suggest-tag fuzzy':'suggest-tag'));
+   btn.onmousedown=e=>{
+    e.preventDefault();
+    const {prefix}=parseParts();
+    hide();
+    onPick(it.symbol,prefix);
+   };
+   list.append(btn);
+  });
+  box.append(list);
+  box.hidden=false;
+ }
+ async function querySuggest(){
+  const id=++reqId,{prefix,current}=parseParts();
+  items=filterExcluded(localSearch(current,8),prefix).slice(0,7);
+  active=items.length?0:-1;
+  draw(current);
+  if(!current)return;
+  try{
+   const r=await fetch('/search?q='+encodeURIComponent(current));
+   if(!r.ok||id!==reqId)return;
+   const data=await r.json();
+   if(id!==reqId||!Array.isArray(data.items)||!data.items.length)return;
+   items=filterExcluded(data.items,prefix).slice(0,7);
+   active=items.length?0:-1;
+   draw(current);
+  }catch{}
+ }
+ input.addEventListener('focus',querySuggest);
+ input.addEventListener('input',querySuggest);
+ input.addEventListener('blur',()=>setTimeout(hide,140));
+ input.addEventListener('keydown',e=>{
+  if(box.hidden||!items.length)return;
+  if(e.key==='ArrowDown'){e.preventDefault();active=(active+1)%items.length;draw(parseParts().current)}
+  else if(e.key==='ArrowUp'){e.preventDefault();active=(active-1+items.length)%items.length;draw(parseParts().current)}
+  else if(e.key==='Escape'){hide()}
+  else if(e.key==='Enter'&&active>=0){
+   const {prefix,current}=parseParts();
+   const curUp=current.toUpperCase();
+   const exact=!current||(valid(curUp)&&items.some(x=>x.symbol===curUp));
+   if(!exact){e.preventDefault();const picked=items[active].symbol;hide();onPick(picked,prefix)}
+  }
+ });
+ return {hide};
+}
+
+function resolveMultiTokens(raw){
+ const parts=String(raw||'').replaceAll('，',',').split(/[,;\s；]+/).map(x=>x.trim()).filter(Boolean);
+ const out=[];
+ for(const tok of parts){
+  const up=tok.toUpperCase();
+  if(valid(up)){out.push(up);continue}
+  const m=localSearch(tok,1);
+  if(m.length&&m[0].score>=75)out.push(m[0].symbol);
+  else out.push(up);
+ }
+ return [...new Set(out)].join(',');
+}
+
 const switchDialog=$('#switchDialog');
 const tickerSuggest=attachTickerSuggest($('#ticker'),$('#tickerSuggest'),sym=>{
  switchDialog.close();
@@ -1683,7 +1791,12 @@ $('#watchToggle').onclick=()=>{
 $('#params').onsubmit=e=>{
  e.preventDefault();
  for(const [key,value] of new FormData(e.target)){
-  options[key]=key==='symbols'?value.replaceAll('，',',').toUpperCase():value;
+  if(key==='symbols'){
+   const resolved=resolveMultiTokens(value);
+   options[key]=resolved;
+   const inp=e.target.querySelector('input[name="symbols"]');
+   if(inp)inp.value=resolved;
+  }else options[key]=value;
  }
  run();
 };
@@ -1902,6 +2015,14 @@ async function updateWatchlistServer(nextList){
   $('#autoMsg').textContent='保存自选股失败，请检查本机服务。';
  }
 }
+
+attachMultiSuggest($('#autoWatchInput'),$('#autoWatchSuggest'),{
+ excludeList:()=>watchlist,
+ async onPick(sym){
+  $('#autoWatchInput').value='';
+  await updateWatchlistServer([...watchlist,sym]);
+ }
+});
 
 $('#autoWatchForm').onsubmit=async e=>{
  e.preventDefault();
