@@ -142,6 +142,10 @@ class Handler(BaseHTTPRequestHandler):
             from src.scheduler import automation_snapshot
 
             return self.reply(automation_snapshot())
+        if self.path == "/model-status":
+            from src.analysis.sentiment import model_status
+
+            return self.reply(model_status())
         if self.path.startswith("/report?"):
             from src.analysis.report import read_report
 
@@ -222,6 +226,11 @@ class Handler(BaseHTTPRequestHandler):
                 except ValueError as e:
                     return self.reply({"error": str(e)}, 400)
                 return self.reply({"symbols": saved})
+            if self.path == "/model-download":
+                from src.analysis.sentiment import model_status, start_background_download
+
+                start_background_download()
+                return self.reply(model_status())
             if self.path == "/automation/run":
                 from src.scheduler import JOB_FUNCS, automation_snapshot
 
@@ -251,6 +260,13 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     os.umask(0o077)
     with database(load().db):
+        pass
+    try:
+        from src.analysis.sentiment import start_background_download
+
+        if start_background_download():
+            print("▶ 首次运行：正在后台自动下载 FinBERT 情绪模型（网页可立即打开使用）", flush=True)
+    except Exception:
         pass
     bg_scheduler = None
     if os.environ.get("P4_DISABLE_SCHEDULER") != "1":

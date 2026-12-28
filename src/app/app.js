@@ -402,10 +402,79 @@ window.addEventListener('keydown',e=>{
   }
 });
 
+function fmtMb(bytes){
+  return (bytes/(1024*1024)).toFixed(1)+' MB';
+}
+let modelWasDownloading=false;
+async function pollModelStatus(){
+  const box=$('#modelBanner');
+  if(!box)return;
+  try{
+    const r=await fetch('/model-status');
+    if(!r.ok)return;
+    const s=await r.json();
+    if(s.state==='ready'){
+      if(modelWasDownloading){
+        modelWasDownloading=false;
+        box.hidden=false;
+        box.className='model-banner ready';
+        box.replaceChildren(el('div','✓ FinBERT 情绪模型下载完成，所有页面已完全就绪！','model-banner-title'));
+        setTimeout(()=>{box.hidden=true},4500);
+      }else{
+        box.hidden=true;
+      }
+      return;
+    }
+    if(s.state==='pending'&&token){
+      await fetch('/model-download',{method:'POST',headers:{'Content-Type':'application/json','X-Panel':token},body:'{}'}).catch(()=>{});
+      setTimeout(pollModelStatus,800);
+      return;
+    }
+    if(s.state==='downloading'){
+      modelWasDownloading=true;
+      box.hidden=false;
+      box.className='model-banner';
+      const top=el('div','','model-banner-top');
+      const title=el('span','','model-banner-title');
+      title.append('首次启动 · 正在后台下载英文情绪模型（FinBERT）');
+      if(s.host)title.append(el('span','来源 '+s.host,'tag ok'));
+      const statTxt=s.total>0
+        ?fmtMb(s.downloaded)+' / '+fmtMb(s.total)+'（'+s.percent.toFixed(1)+'%）'
+        :(s.downloaded>0?fmtMb(s.downloaded)+' · 正在下载…':'正在连接下载源…');
+      top.append(title,el('span',statTxt,'model-banner-stat'));
+      const bar=el('progress');
+      bar.max=100;
+      if(s.total>0)bar.value=s.percent;
+      const sub=el('div','下载期间不影响其他功能（行情、估值、同业、宏观、回测、组合均可正常使用），下载完自动永久缓存。','model-banner-sub');
+      box.replaceChildren(top,bar,sub);
+      setTimeout(pollModelStatus,1000);
+      return;
+    }
+    if(s.state==='error'){
+      modelWasDownloading=false;
+      box.hidden=false;
+      box.className='model-banner err';
+      const top=el('div','','model-banner-top');
+      top.append(el('span','FinBERT 情绪模型暂未下载完成','model-banner-title'),el('span','不影响其他页面使用','model-banner-stat'));
+      const sub=el('div','','model-banner-sub');
+      sub.append(el('span',s.error||'请检查网络后重试'));
+      const retry=el('button','重试下载');
+      retry.type='button';
+      retry.onclick=async()=>{
+        if(!token)return;
+        await fetch('/model-download',{method:'POST',headers:{'Content-Type':'application/json','X-Panel':token},body:'{}'}).catch(()=>{});
+        pollModelStatus();
+      };
+      sub.append(retry);
+      box.replaceChildren(top,sub);
+    }
+  }catch{}
+}
+
 const initialSymbol=new URLSearchParams(location.search).get('symbol');
 if(valid(initialSymbol))$('#symbol').value=initialSymbol;
 renderWatchlist();
-loadStatus().catch(()=>{
+loadStatus().then(()=>pollModelStatus()).catch(()=>{
   $('#keySummary').textContent='未连接';
   $('#message').textContent='无法连接本机服务，请确认启动脚本正在运行。';
 });

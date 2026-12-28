@@ -180,6 +180,20 @@ section{container-type:inline-size}
 .suggest-tag{font-size:11px;font-weight:600;padding:2px 7px;border-radius:999px;background:#eef3f2;color:var(--ink-2);white-space:nowrap;flex-shrink:0}
 .suggest-tag.fuzzy{background:var(--warn-bg);color:var(--warn)}
 .suggest-empty{padding:12px;font-size:12.5px;color:var(--dim);text-align:center}
+
+/* First-run FinBERT Model Download Progress Banner */
+.model-banner{display:grid;gap:7px;margin:14px 0 0;padding:13px 16px;border-radius:13px;background:linear-gradient(90deg,#edf8f4 0%,#ffffff 65%);border:1px solid #b6e0d2;border-left:4px solid var(--accent);box-shadow:var(--shadow-sm)}
+.model-banner.ready{background:var(--up-bg);border-color:#9edbc5;border-left-color:var(--up)}
+.model-banner.err{background:var(--warn-bg);border-color:#efd4a0;border-left-color:#c97b23}
+.model-banner-top{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;font-size:13.5px;color:var(--ink)}
+.model-banner-title{display:inline-flex;align-items:center;flex-wrap:wrap;gap:8px;font-weight:700}
+.model-banner-stat{font:600 12.5px var(--mono);color:var(--accent)}
+.model-banner.err .model-banner-stat{color:var(--warn)}
+.model-banner progress{width:100%;height:8px;appearance:none;-webkit-appearance:none;border:0;border-radius:999px;overflow:hidden;background:#dcebe6}
+.model-banner progress::-webkit-progress-bar{background:#dcebe6;border-radius:999px}
+.model-banner progress::-webkit-progress-value{background:var(--accent);border-radius:999px;transition:width .25s ease}
+.model-banner-sub{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;font-size:12px;color:var(--dim)}
+.model-banner-sub button{padding:3px 10px;font-size:12px;height:auto}
 .entry-input-wrap{flex:1;display:flex;align-items:center;background:var(--surface-soft);border:1px solid var(--line-strong);border-radius:11px;padding:0 8px 0 12px;transition:border-color .15s,box-shadow .15s}
 .entry-input-wrap:focus-within{background:var(--surface);border-color:var(--accent);box-shadow:0 0 0 3px rgba(11,107,92,.13)}
 .entry-prefix{font:700 12px var(--mono);color:var(--dim);padding-right:10px;border-right:1px solid var(--line)}

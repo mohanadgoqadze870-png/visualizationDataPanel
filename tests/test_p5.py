@@ -93,6 +93,10 @@ def test_finbert_first_run_auto_download(tmp_path):
     assert (folder / "model.onnx").read_bytes() == b"stub-model-bytes"
     # Second call should use existing files with zero HTTP requests
     ensure_model(folder, transport=httpx.MockTransport(lambda req: pytest.fail("should not download twice")))
+    from src.analysis.sentiment import model_status
+
+    st = model_status(folder)
+    assert st["state"] == "ready" and st["percent"] == 100.0
 
 
 def test_query_berkshire_diff_end_to_end(tmp_path):
