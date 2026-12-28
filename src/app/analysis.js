@@ -1286,7 +1286,7 @@ const pageRenderers={
    grid:{left:56,top:16,right:14,bottom:76},
    xAxis:{...ax,axisLabel:{...ax.axisLabel,rotate:n>4?25:0}},
    yAxis:{...ax,inverse:true},
-   visualMap:{min:-1,max:1,orient:'horizontal',left:'center',bottom:0,itemWidth:12,itemHeight:110,inRange:{color:['#c35539','#f1f5f4','#0b6b5c']}},
+   visualMap:{min:-1,max:1,precision:2,orient:'horizontal',left:'center',bottom:0,itemWidth:12,itemHeight:140,text:['+1.00 正相关','-1.00 负相关'],textStyle:{fontSize:11,color:'#586f6b'},formatter:v=>Number(v).toFixed(2),inRange:{color:['#c35539','#f1f5f4','#0b6b5c']}},
    series:[{type:'heatmap',data,label:{show:true,formatter:p=>fmt(p.data[2]),fontSize:n>4?10:12},itemStyle:{borderColor:'#fff',borderWidth:2.5}}]
   },false,'越接近 1.00 表示越同涨同跌');
   donut(plots,'模拟资金权重',d.symbols,d.weights,colors,methodLabel+'分配结果');
