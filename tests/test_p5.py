@@ -732,3 +732,42 @@ def test_etf_history_redirects_from_stocks_to_etf_path(tmp_path):
     df, meta = Market(cfg, cache, "GLD").prices()
     assert meta.source == "Stock Analysis" and "/etf/gld/history/" in meta.endpoint
     assert df["日期"].iloc[0] == "2026-12-28" and df["复权收盘"].iloc[0] == 329.02
+
+
+def test_delisted_flag_etf_financials_msg_and_brk_b_finviz(tmp_path):
+    cfg = load(tmp_path)
+
+    # 1. Delisted stock (last price in 2023) must be explicitly flagged
+    old_html = """<html><table>
+    <tr><th>Date</th><th>Open</th><th>High</th><th>Low</th><th>Close</th><th>Adj. Close</th><th>Change</th><th>Volume</th></tr>
+    <tr><td>Mar 09, 2023</td><td>176.55</td><td>177.00</td><td>105.00</td><td>106.04</td><td>106.04</td><td>-60.4%</td><td>38,000,000</td></tr>
+    </table></html>"""
+
+    def handler(req):
+        u = str(req.url)
+        if "query1.finance.yahoo.com" in u:
+            return httpx.Response(429)
+        if "/stocks/sivb/history/" in u:
+            return httpx.Response(200, text=old_html)
+        if "/stocks/spy/financials/" in u:
+            return httpx.Response(301, headers={"Location": "/etf/spy/financials/"})
+        if "/etf/spy/financials/" in u:
+            return httpx.Response(404)
+        if "finviz.com/stock" in u:
+            assert req.url.params.get("t") == "BRK-B"
+            return httpx.Response(
+                200,
+                text='<table class="snapshot-table2"></table><a href="screener.ashx?t=JPM,CB,PGR">Peers</a>',
+            )
+        return httpx.Response(404)
+
+    cache = Cache(tmp_path / "edge.sqlite3", httpx.MockTransport(handler))
+    df_old, _ = Market(cfg, cache, "SIVB").prices()
+    assert df_old.attrs.get("delisted_or_halted") is True
+    assert "停更" in df_old.attrs["warning"] and "退市" in df_old.attrs["warning"]
+
+    with pytest.raises(Unavailable, match="ETF 基金"):
+        Market(cfg, cache, "SPY").financials()
+
+    df_peers, _ = Market(cfg, cache, "BRK.B").peers()
+    assert df_peers["同业代码"].tolist() == ["JPM", "CB", "PGR"]

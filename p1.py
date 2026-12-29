@@ -263,6 +263,8 @@ class Handler(BaseHTTPRequestHandler):
             msg = str(e)
             if "请先填写" in msg:
                 self.reply({"error": msg, "code": "missing_key"}, 400)
+            elif "ETF 基金" in msg:
+                self.reply({"error": msg, "code": "not_applicable"}, 400)
             elif "HTTP 404" in msg or "未找到该股票代码" in msg:
                 self.reply({"error": msg, "code": "not_found"}, 404)
             elif any(

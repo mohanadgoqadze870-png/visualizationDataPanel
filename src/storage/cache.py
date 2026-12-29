@@ -4,7 +4,7 @@ import time
 from collections import defaultdict
 from contextlib import contextmanager
 from datetime import UTC, datetime
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode, urljoin, urlsplit
 
 import httpx
 
@@ -27,6 +27,8 @@ class Cache:
             },
         )
         self.locks = defaultdict(threading.Lock)
+        self.url_locks = defaultdict(threading.Lock)
+        self.pace_lock = threading.Lock()
         self.next = defaultdict(float)
         self.errors = {}
         self._tls = threading.local()
@@ -84,15 +86,19 @@ class Cache:
             params["apikey" if key == "FMP_API_KEY" else "api_key"] = cfg.credentials[
                 key
             ]
-        with self.locks[group]:
+        with self.url_locks[public]:
             with sqlite3.connect(self.path) as db:
                 old = db.execute(
                     "SELECT at, body FROM responses WHERE url=?", (public,)
                 ).fetchone()
 
-            def pack(at, body, state, error=""):
+            def pack(at, body, state, error="", final_url=None):
                 meta = SourceMeta(
-                    name, datetime.fromtimestamp(at, UTC), public, note, bool(error)
+                    name,
+                    datetime.fromtimestamp(at, UTC),
+                    final_url or public,
+                    note,
+                    bool(error),
                 )
                 return body, meta, state, error
 
@@ -108,8 +114,17 @@ class Cache:
                 host_until, host_reason = self.errors.get("host:" + host, (0, ""))
                 if time.monotonic() < host_until:
                     raise Unavailable(host_reason)
+                final_public = public
                 for attempt in range(2):
-                    time.sleep(max(0, self.next[group] - time.monotonic()))
+                    # Reserve polite per-host pacing slot without holding lock during network I/O
+                    interval = 1 / cfg.sec_rps if sec else 1.1
+                    with self.pace_lock:
+                        now_m = time.monotonic()
+                        slot = max(now_m, self.next[group])
+                        self.next[group] = slot + interval
+                    wait_s = slot - now_m
+                    if wait_s > 0:
+                        time.sleep(wait_s)
                     if key == "FMP_API_KEY":
                         day = datetime.now(UTC).date().isoformat()
                         with sqlite3.connect(self.path) as db:
@@ -122,14 +137,30 @@ class Cache:
                                 (day, cfg.fmp_daily_limit),
                             ).rowcount:
                                 raise Unavailable("已达本地 FMP 每日请求上限")
-                    self.next[group] = time.monotonic() + (
-                        1 / cfg.sec_rps if sec else 1.1
-                    )
                     try:
                         req_kwargs = {"params": params, "headers": headers}
                         if timeout is not None:
                             req_kwargs["timeout"] = timeout
                         r = self.client.get(url, **req_kwargs)
+                        # Follow up to 2 safe same-host HTTPS redirects (e.g. /stocks/gld -> /etf/gld or renamed tickers)
+                        hops = 0
+                        cur_url = url
+                        while r.status_code in (301, 302, 307, 308) and hops < 2:
+                            loc = r.headers.get("location")
+                            if not loc:
+                                break
+                            nxt = urljoin(cur_url, loc)
+                            sp = urlsplit(nxt)
+                            if sp.scheme != "https" or sp.hostname != host:
+                                break
+                            cur_url = nxt
+                            final_public = nxt
+                            r = self.client.get(
+                                nxt,
+                                headers=headers,
+                                **({"timeout": timeout} if timeout is not None else {}),
+                            )
+                            hops += 1
                     except httpx.HTTPError:
                         if host == "fred.stlouisfed.org":
                             self.errors["host:" + host] = (
@@ -138,7 +169,8 @@ class Cache:
                             )
                         raise Unavailable("网络异常或请求超时") from None
                     if r.status_code == 429:
-                        self.next[group] = time.monotonic() + 1
+                        with self.pace_lock:
+                            self.next[group] = max(self.next[group], time.monotonic() + 1)
                         if host == "query1.finance.yahoo.com":
                             self.errors["host:" + host] = (
                                 time.monotonic() + 60,
@@ -149,6 +181,10 @@ class Cache:
                         time.sleep(1.5)
                         continue
                     if r.status_code == 404:
+                        if "/etf/" in final_public:
+                            raise Unavailable(
+                                "该标的为 ETF 基金，无传统上市公司财报或盈利预期"
+                            )
                         raise Unavailable(
                             "HTTP 404，未找到该股票代码或目标页面不存在（请核对代码是否正确）"
                         )
@@ -174,7 +210,7 @@ class Cache:
                         "INSERT OR REPLACE INTO responses VALUES (?,?,?)",
                         (public, at, r.content),
                     )
-                return pack(at, r.content, "新抓取")
+                return pack(at, r.content, "新抓取", final_url=final_public)
             except Unavailable as exc:
                 self.errors[public] = (time.monotonic() + 90, str(exc))
                 if old:

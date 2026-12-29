@@ -83,9 +83,10 @@ class Market:
             raise
 
     def yahoo(self):
+        y_sym = self.symbol.replace(".", "-")
         packet = self.get(
             "Yahoo Finance",
-            f"https://query1.finance.yahoo.com/v8/finance/chart/{self.symbol}",
+            f"https://query1.finance.yahoo.com/v8/finance/chart/{y_sym}",
             1800,
             params={"range": "3mo", "interval": "1d"},
             note="非官方接口，可能延迟",
@@ -150,10 +151,15 @@ class Market:
                 )
             except ValueError:
                 continue
+        clean_reason = (
+            ""
+            if not reason or "HTTP 404" in reason
+            else (" · " + reason)
+        )
         return result(
             packet,
             rows,
-            "Yahoo 暂不可用，使用备用日线" + (" · " + reason if reason else ""),
+            "Yahoo 暂不可用，使用备用日线" + clean_reason,
         )
 
     def prices(self):
@@ -206,6 +212,27 @@ class Market:
         tmp = folder / str(uuid4())
         merged.to_parquet(tmp, index=False)
         tmp.replace(target)
+
+        # Flag delisted / long-halted tickers (latest close >= 14 days old) and OTC redirects
+        notes = []
+        if "/quote/otc/" in (meta.endpoint or ""):
+            notes.append("该代码已跳转至场外 OTC 报价，原美股可能已退市或更名")
+        if "日期" in merged.columns and not merged.empty:
+            last_str = str(merged["日期"].max())
+            last_dt = parse_trade_date(last_str)
+            if last_dt is not None:
+                lag_days = max(0, (datetime.now(UTC).date() - last_dt).days)
+                if lag_days >= 14:
+                    merged.attrs["delisted_or_halted"] = True
+                    merged.attrs["price_lag_days"] = lag_days
+                    merged.attrs["last_trade_date"] = last_str
+                    notes.append(
+                        f"⚠ 最新行情停留在 {last_str}（已停更 {lag_days} 天，疑似已退市、更名或长期停牌，切勿当作现价）"
+                    )
+        if notes:
+            merged.attrs["warning"] = " · ".join(
+                filter(None, [*notes, merged.attrs.get("warning")])
+            )
         return merged, meta
 
     def financials(self):
@@ -283,11 +310,13 @@ class Market:
         )
 
     def finviz(self):
+        # Finviz uses hyphens for share classes (e.g. BRK-B instead of BRK.B)
+        fv_sym = self.symbol.replace(".", "-")
         return self.get(
             "Finviz",
             "https://finviz.com/stock",
             3600,
-            params={"t": self.symbol},
+            params={"t": fv_sym},
             note="公开页面，仅供研究，非实时",
             valid=lambda r: "snapshot-table" in r.text,
         )

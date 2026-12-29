@@ -489,8 +489,10 @@ function renderValuationSection(sec,head,d,err){
  const fiveYrPv=d.value-d.residual;
  const highTerm=termShare>=70;
 
+ const impliedModelMult=d.fcf>0?(d.value/d.fcf):null;
+ const impliedMktMult=d.fcf>0?(d.close/d.fcf):null;
  kpiGrid(sec,[
-  {label:'模型估值 / 股',value:money(d.value),valTone:gap>5?'up':gap<-5?'down':'',delta:'较现价 '+signedPct(gap),deltaTone:gap>0?'up':gap<0?'down':'neutral',sub:'仅反映当前可编辑假设',tip:'未来 5 年预测每股自由现金流折现之和 + 第 5 年末永续终值折现，属于简化情景推演，并非目标价预测。'},
+  {label:'模型估值 / 股',value:money(d.value),valTone:gap>5?'up':gap<-5?'down':'',delta:'较现价 '+signedPct(gap),deltaTone:gap>0?'up':gap<0?'down':'neutral',sub:'假设隐含 '+fmt(impliedModelMult,'×',1)+' FCF（现价 '+fmt(impliedMktMult,'×',1)+'）',tip:'未来 5 年预测每股自由现金流折现之和 + 第 5 年末永续终值折现。默认 8%/10%/2.5% 对应约 16× FCF 的保守基准，对高成长龙头自然偏低，请按自身预期调整上方增速与折现率。'},
   {label:'最近收盘价',value:money(d.close),delta:'52 周 '+signedPct(d.change),deltaTone:tone(d.change)||'neutral',sub:'交易日 '+d.date,tip:'市场最近一个交易日未复权收盘价，用于与模型估算结果进行现实对照。'},
   {label:'终值现值占比',value:pct(termShare,1),valTone:highTerm?'warn-val':'',delta:highTerm?'对远期假设高度敏感':'结构相对均衡',deltaTone:highTerm?'warn':'up',sub:'终值现值 '+money(d.residual)+' / 股',tip:'第 6 年起永续现金流折现占总估值的比重。现实投研中高于 70% 时，估值对折现率与永续增速极为敏感。'},
   {label:'自由现金流底座',value:money(d.fcf),delta:'市盈率 '+fmt(d.pe,'×'),deltaTone:'neutral',sub:'每股收益 EPS '+money(d.eps),tip:'模型起算的每股自由现金流（FCF/Share），对比 EPS 可观察盈利转为现金流的含金量。'}
@@ -877,12 +879,15 @@ const pageRenderers={
    parts.push('市盈率较'+peerRef+(peRel<0?'折价 ':'溢价 ')+fmt(Math.abs(peRel),'%',1));
   }
 
+  const delisted=Boolean(prices.delisted_or_halted);
+  const lagDays=Number(prices.price_lag_days||0);
   renderTakeaway({
-   tone:hasDcf&&(valData.residual/valData.value*100)>=70?'warn':(periodRet>0?'up':''),
-   pill:'个股一站式速览',
-   headline:parts.join(' · ')||symbol+' 综合研究面板',
-   body:'本页将行情、财报与分析师预期、自由现金流折现（DCF）与同业对比整合在同一视图。DCF 估值高度依赖增长与折现假设，分析师预期并非实际业绩，请结合敏感性矩阵与同业盈利质量交叉印证。',
+   tone:delisted||(hasDcf&&(valData.residual/valData.value*100)>=70)?'warn':(periodRet>0?'up':''),
+   pill:delisted?'疑似退市 / 行情停更':'个股一站式速览',
+   headline:(delisted?'⚠ 行情停留在 '+dates.at(-1)+'（已停更 '+lagDays+' 天，非现价） · ':'')+(parts.join(' · ')||symbol+' 综合研究面板'),
+   body:(delisted?'重要警示：该标的最新收盘记录停留在 '+dates.at(-1)+'，距今已停更 '+lagDays+' 天，极可能已退市、并购退市或长期停牌，页面价格仅为历史最后交易日记录，切勿当作当前市价！ ':'')+'本页将行情、财报与分析师预期、自由现金流折现（DCF）与同业对比整合在同一视图。DCF 默认假设（8%/10%/2.5%）属保守基准（约 16× FCF），对高成长龙头常低于现价，请结合敏感性矩阵自行调整增速与折现率。',
    tags:[
+    ...(delisted?[{text:'行情停更 '+lagDays+' 天（非现价）',kind:'caution'}]:[]),
     ...(periodRet!==null?[{text:'近 '+dates.length+' 日涨跌 '+signedPct(periodRet,1),kind:periodRet>0?'good':periodRet<0?'bad':''}]:[]),
     ...(valGap!==null?[{text:'DCF 隐含空间 '+signedPct(valGap,1),kind:valGap>0?'good':valGap<0?'bad':''}]:[]),
     ...(valData&&valData.dcfAvailable===false?[{text:'FCF 为负 · 不适用 DCF',kind:'caution'}]:[]),
