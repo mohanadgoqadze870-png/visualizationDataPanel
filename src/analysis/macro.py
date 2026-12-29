@@ -10,7 +10,7 @@ LABELS = {
 }
 
 
-def transform(series, raw):
+def transform(series, raw, months=36):
     values = pd.to_numeric(raw, errors="coerce").sort_index().dropna()
     if series == "CPIAUCSL":
         prior = values.copy()
@@ -20,7 +20,9 @@ def transform(series, raw):
         values = values / 1000
     if len(values) < 2:
         raise Unavailable("可用观测期不足")
-    return values.tail(24)
+    cutoff = values.index.max() - pd.DateOffset(months=months - 1)
+    windowed = values[values.index >= cutoff]
+    return windowed if len(windowed) >= 2 else values.tail(2)
 
 
 def series_data(market, key):

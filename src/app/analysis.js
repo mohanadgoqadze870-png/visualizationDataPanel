@@ -211,18 +211,20 @@ function plot(parent,title,option,short=false,sub=''){
  return box;
 }
 
-const baseGrid={top:50,bottom:14,left:8,right:18,containLabel:true};
+const baseGrid={top:50,bottom:14,left:8,right:28,containLabel:true};
 const baseAxis={axisLine:{show:false},axisTick:{show:false},axisLabel:{hideOverlap:true,fontSize:11,color:'#566d70'}};
 
 function graph(parent,title,labels,lines,opts={}){
- const {unit='',color=colors,short=false,sub='',refLine=null,yMin=null,yMax=null,markers=null}=opts;
+ const {unit='',color=colors,short=false,sub='',refLine=null,yMin=null,yMax=null,markers=null,connectNulls=false,showSymbol=false}=opts;
  const multi=lines.length>1;
  const series=lines.map(([name,data],i)=>{
   const s={
    type:'line',
    name,
    data,
-   showSymbol:false,
+   connectNulls,
+   showSymbol,
+   symbolSize:showSymbol?5:4,
    smooth:false,
    lineStyle:{width:i?2:2.6,type:i?'dashed':'solid'},
    areaStyle:i?undefined:{opacity:.08}
@@ -657,15 +659,36 @@ function renderMacroSection(sec,d,err){
   ]);
  });
  kpiGrid(sec,kpiItems);
+ // Build one unified 36-month calendar X-axis across all 4 macro charts
+ const allDates=d.series.flatMap(r=>r.dates).filter(x=>/^\d{4}-\d{2}$/.test(x)).sort();
+ const endYM=allDates.at(-1)||'';
+ const commonAxis=[];
+ if(endYM){
+  const [ey,em]=endYM.split('-').map(Number);
+  for(let k=35;k>=0;k--){
+   const total=ey*12+(em-1)-k;
+   const y=Math.floor(total/12),m=(total%12)+1;
+   commonAxis.push(y+'-'+String(m).padStart(2,'0'));
+  }
+ }
  const plots=el('div','','plots-grid even');
  sec.append(plots);
  d.series.forEach((r,i)=>{
-  graph(plots,r.title,r.dates,[[r.title,r.values]],{
-   unit:r.unit==='%'?'%':'',color:[colors[i]],short:true,sub:'单位：'+r.unit+' · 截至 '+r.dates.at(-1),
+  const byDate=Object.fromEntries(r.dates.map((dt,idx)=>[dt,r.values[idx]]));
+  const alignedLabels=commonAxis.length?commonAxis:r.dates;
+  const alignedVals=commonAxis.length?commonAxis.map(dt=>dt in byDate?byDate[dt]:null):r.values;
+  const isQuarterly=r.key==='GDP';
+  graph(plots,r.title,alignedLabels,[[r.title,alignedVals]],{
+   unit:r.unit==='%'?'%':'',
+   color:[colors[i]],
+   short:true,
+   connectNulls:true,
+   showSymbol:isQuarterly,
+   sub:'单位：'+r.unit+(isQuarterly?'（季度公布）':'')+' · 截至 '+r.dates.at(-1),
    refLine:r.key==='CPIAUCSL'?{y:2.0,label:'2.0% 通胀目标',color:'#c97b23'}:null
   });
  });
- table(sec,'宏观观测速览与投研含义',['指标','最新值','观测期','较上期变化','较一年前','投研含义与发布滞后'],detailRows,{sub:'均为官方已公布历史值，后续可能存在官方修正'});
+ table(sec,'宏观观测速览与投研含义',['指标','最新值','观测期','较上期变化','较一年前','投研含义与发布滞后'],detailRows,{sub:'四张图已统一对齐至同一近 3 年月度时间轴（季度 GDP 仅标真实公布期，未公布月份留空不外推）'});
 }
 
 // =========================================================================
@@ -1187,7 +1210,7 @@ const pageRenderers={
   const s1=createSection('sec-sentiment','PART 01',symbol+' 新闻情绪（FinBERT）','最近去重英文新闻标题本机推理');
   renderSentimentSection(s1.sec,sData,sentiment.error);
 
-  const s2=createSection('sec-macro','PART 02','美国宏观环境（FRED）','最近 24 个可用观测期与投研含义');
+  const s2=createSection('sec-macro','PART 02','美国宏观环境（FRED）','统一近 3 年时间轴对照（季度 GDP 仅标真实公布期，不外推）');
   renderMacroSection(s2.sec,mData,macro.error);
 
   return [
