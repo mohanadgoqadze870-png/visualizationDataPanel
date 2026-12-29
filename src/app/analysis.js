@@ -2253,7 +2253,7 @@ async function updateWatchlistServer(nextList){
   renderWatchlist();
   renderAutoWatchlist();
   $('#autoMeta').textContent='时区：America/New_York (美东时间) · 已同步至本机 watchlist.json：'+watchlist.join(', ');
-  $('#autoMsg').textContent='自选股已更新为：'+watchlist.join(', ')+'（点击「立即生成今日日报」即按新名单生成）。';
+  $('#autoMsg').textContent='自选股已更新为：'+watchlist.join(', ')+'（点击「一键全量更新并生成日报」即按新名单更新并出报）。';
  }catch{
   $('#autoMsg').textContent='保存自选股失败，请检查本机服务。';
  }
@@ -2353,8 +2353,16 @@ function renderAutomation(snap){
   renderWatchlist();
  }
  renderAutoWatchlist();
- $('#autoMeta').textContent='时区：'+snap.timezone+' · 当前持久化自选股：'+watchlist.join(', ');
+ const schedTxt=snap.scheduler_active?'定时调度运行中（美东盘后自动执行，睡眠唤醒自动补跑）':'定时调度未启动';
+ $('#autoMeta').textContent=schedTxt+' · 自选股：'+watchlist.join(', ');
  if(snap.warning&&!$('#autoMsg').textContent)$('#autoMsg').textContent='⚠ '+snap.warning;
+ const doneCnt=(snap.jobs||[]).filter(j=>j.last_run).length;
+ const sumEl=$('#autoJobsSummary');
+ if(sumEl){
+  const nextDaily=(snap.jobs||[]).find(j=>j.id==='daily_report')?.next_run;
+  const nextTxt=nextDaily?' · 下次自动出报 '+new Date(nextDaily).toLocaleString('zh-CN',{hour12:false}):'';
+  sumEl.textContent='后台定时任务与状态（'+doneCnt+'/'+snap.jobs.length+' 已运行'+(snap.scheduler_active?' · 自动定时已开启':'') +nextTxt+' · 点击展开 / 收起）';
+ }
  const jBox=$('#autoJobs');
  jBox.replaceChildren();
  for(const j of snap.jobs){
@@ -2365,7 +2373,8 @@ function renderAutomation(snap){
   const tagTxt=j.status==='ok'?'成功':j.status==='partial'?'部分降级':j.status==='error'?'失败':'待运行';
   head.append(el('strong',j.name),el('span',j.schedule,'tag'),el('span',tagTxt,tagCls));
   const last=j.last_run?'最近：'+new Date(j.last_run).toLocaleString('zh-CN',{hour12:false})+' · ':'';
-  main.append(head,el('span',last+j.summary,'auto-job-sub'));
+  const next=j.next_run?' · 下次定时：'+new Date(j.next_run).toLocaleString('zh-CN',{hour12:false}):'';
+  main.append(head,el('span',last+j.summary+next,'auto-job-sub'));
   if(Array.isArray(j.warnings)&&j.warnings.length){
    const preview=j.warnings.slice(0,2).join('；')+(j.warnings.length>2?'（共 '+j.warnings.length+' 项）':'');
    main.append(el('span','⚠ '+preview,'auto-job-sub'));
@@ -2379,7 +2388,7 @@ function renderAutomation(snap){
  const rBox=$('#autoReports');
  rBox.replaceChildren();
  if(!snap.reports.length){
-  rBox.append(el('span','尚无已生成的日报，点击上方「立即生成今日日报」即可产出 reports/YYYY-MM-DD_watchlist.md。','muted-cell'));
+  rBox.append(el('span','尚无已生成的日报，点击上方「一键全量更新并生成日报」即可同步全套数据并产出最新日报。','muted-cell'));
   currentReportMd='';currentReportName='';syncReportView();
  }else{
   snap.reports.forEach((rep,idx)=>{
@@ -2462,14 +2471,23 @@ $('#reportDeleteBtn').onclick=async()=>{
 
 async function triggerJob(jobId,btn){
  btn.disabled=true;
- $('#autoMsg').textContent='正在执行任务，请稍候…';
+ $('#autoMsg').textContent=jobId==='run_all'
+  ?'正在一键全量更新（行情 → Form 4 → 13F → 财报日历 → 生成日报），预计需要 15–40 秒…'
+  :'正在执行任务，请稍候…';
  try{
   if(!panelToken){
    const st=await (await fetch('/status')).json();
    panelToken=st.token;
   }
-  const r=await postJson('/automation/run',{job:jobId,include_ai:$('#autoIncludeAi').checked},panelToken);
+  const timeoutMs=jobId==='run_all'?150000:90000;
+  let r=await postJson('/automation/run',{job:jobId,include_ai:$('#autoIncludeAi').checked},panelToken,timeoutMs);
+  if(r.error&&String(r.error).includes('刷新本地页面')){
+   const st=await (await fetch('/status')).json();
+   panelToken=st.token;
+   r=await postJson('/automation/run',{job:jobId,include_ai:$('#autoIncludeAi').checked},panelToken,timeoutMs);
+  }
   if(r.error){$('#autoMsg').textContent=r.error;return}
+  if(jobId==='run_all'||jobId==='market_update')cache.clear();
   renderAutomation(r.snapshot);
   $('#autoMsg').textContent=r.entry.summary;
   if(r.entry.report){
@@ -2478,7 +2496,7 @@ async function triggerJob(jobId,btn){
    if(target)openReport(r.entry.report,target);
   }
  }catch{
-  $('#autoMsg').textContent='执行失败，请确认已重启本地服务加载 P4 路由。';
+  $('#autoMsg').textContent='执行失败或超时，请确认本机服务正常运行。';
  }finally{
   btn.disabled=false;
  }
@@ -2487,7 +2505,7 @@ async function triggerJob(jobId,btn){
 $('#autoBtn').onclick=()=>{autoDialog.showModal();loadAutomation()};
 $('#autoClose').onclick=()=>autoDialog.close();
 autoDialog.onclick=e=>{if(e.target===autoDialog)autoDialog.close()};
-$('#genReportBtn').onclick=e=>triggerJob('daily_report',e.currentTarget);
+$('#genReportBtn').onclick=e=>triggerJob('run_all',e.currentTarget);
 
 function fmtMb(bytes){return (bytes/(1024*1024)).toFixed(1)+' MB'}
 let modelWasDownloading=false;

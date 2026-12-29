@@ -243,6 +243,36 @@ def job_daily_report(cfg=None, cache=None, *, include_ai=True):
     )
 
 
+def job_run_all(cfg=None, cache=None, *, include_ai=True):
+    """Run all 5 research pipeline jobs in order so every status updates together before generating the report."""
+    cfg = cfg or load()
+    cache = cache or _make_cache(cfg)
+    steps = {}
+    for jid in ("market_update", "form4_update", "sec13f_update", "earnings_calendar"):
+        steps[jid] = JOB_FUNCS[jid](cfg=cfg, cache=cache)
+    rep = job_daily_report(cfg=cfg, cache=cache, include_ai=include_ai)
+    steps["daily_report"] = rep
+    ok_cnt = sum(1 for v in steps.values() if v.get("status") == "ok")
+    partial_cnt = sum(1 for v in steps.values() if v.get("status") == "partial")
+    err_cnt = sum(1 for v in steps.values() if v.get("status") == "error")
+    if err_cnt == len(steps) or rep.get("status") == "error":
+        overall = "error"
+    elif partial_cnt or err_cnt:
+        overall = "partial"
+    else:
+        overall = "ok"
+    detail = f"全流程已更新 5/5 项任务（成功 {ok_cnt} / 部分降级 {partial_cnt} / 失败 {err_cnt}）· {rep['summary']}"
+    return {
+        "last_run": rep.get("last_run"),
+        "status": overall,
+        "summary": detail,
+        "warnings": rep.get("warnings", []),
+        "report": rep.get("report"),
+        "ai_status": rep.get("ai_status"),
+        "steps": {k: v.get("status") for k, v in steps.items()},
+    }
+
+
 JOB_FUNCS = {
     "market_update": job_market_update,
     "form4_update": job_form4_update,
@@ -436,14 +466,23 @@ def build_scheduler(cfg=None, *, background=False, include_ai=True):
     return sched
 
 
-def automation_snapshot(root=None):
+def automation_snapshot(root=None, scheduler=None):
     base = ROOT if root is None else Path(root)
     state = load_status(base)
     wl, wl_warn = load_watchlist_with_status(base)
     snap_warnings = [w for w in (state.get("warning"), wl_warn) if w]
+    sched_running = bool(scheduler is not None and getattr(scheduler, "running", False))
     jobs = []
     for spec in JOB_SPECS:
         rec = state.get("jobs", {}).get(spec["id"], {})
+        next_run = None
+        if scheduler is not None:
+            try:
+                job_obj = scheduler.get_job(spec["id"])
+                if job_obj is not None and getattr(job_obj, "next_run_time", None):
+                    next_run = job_obj.next_run_time.isoformat()
+            except Exception:
+                next_run = None
         jobs.append(
             {
                 "id": spec["id"],
@@ -451,6 +490,7 @@ def automation_snapshot(root=None):
                 "schedule": spec["schedule"],
                 "desc": spec["desc"],
                 "last_run": rec.get("last_run"),
+                "next_run": next_run,
                 "status": rec.get("status", "idle"),
                 "summary": rec.get("summary", "尚未运行"),
                 "warnings": rec.get("warnings", []),
@@ -458,6 +498,7 @@ def automation_snapshot(root=None):
         )
     out = {
         "timezone": "America/New_York (美东时间)",
+        "scheduler_active": sched_running,
         "watchlist": wl,
         "jobs": jobs,
         "reports": list_reports(base)[:14],
@@ -503,15 +544,9 @@ def main(argv=None):
         return 0
 
     if args.run_now:
-        print("▶ 1/3 更新自选股日线行情...", flush=True)
-        r1 = job_market_update(cfg, cache)
-        print("  ", r1["summary"], flush=True)
-        print("▶ 2/3 检查自选股 Form 4 高管交易...", flush=True)
-        r2 = job_form4_update(cfg, cache)
-        print("  ", r2["summary"], flush=True)
-        print("▶ 3/3 生成今日中文研究报告...", flush=True)
-        r3 = job_daily_report(cfg, cache, include_ai=include_ai)
-        print("  ", r3["summary"], flush=True)
+        print("▶ 执行全流程更新（行情 + Form 4 + 13F + 财报日历 + 今日日报）...", flush=True)
+        res_all = job_run_all(cfg, cache, include_ai=include_ai)
+        print("  ", res_all["summary"], flush=True)
         return 0
 
     sched = build_scheduler(cfg, background=False, include_ai=include_ai)

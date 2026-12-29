@@ -119,12 +119,12 @@
     </form>
   </div>
   <div class="auto-actions">
-    <button type="button" id="genReportBtn" class="main">立即生成今日日报</button>
+    <button type="button" id="genReportBtn" class="main">一键全量更新并生成日报</button>
     <label class="auto-check"><input type="checkbox" id="autoIncludeAi" checked> 附带 AI 解读摘要（未配 Key 自动降级）</label>
   </div>
   <p id="autoMsg" role="status"></p>
   <details class="auto-jobs-fold">
-    <summary>后台定时任务与状态（点击展开 / 收起）</summary>
+    <summary id="autoJobsSummary">后台定时任务与状态（点击展开 / 收起）</summary>
     <div id="autoJobs" class="auto-jobs"></div>
   </details>
   <div class="auto-reports-wrap">

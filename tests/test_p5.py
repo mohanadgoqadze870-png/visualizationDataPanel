@@ -1407,3 +1407,48 @@ def test_round6b_corruption_self_healing_and_strict_param_types(tmp_path):
     assert any(p.name.startswith("automation_status.json.corrupt.") for p in st_file.parent.iterdir())
 
 
+def test_job_run_all_and_scheduler_next_run_snapshot(tmp_path, monkeypatch):
+    """One-click run_all updates all 5 jobs' statuses and automation_snapshot exposes live next_run."""
+    from src.scheduler import (
+        JOB_FUNCS,
+        automation_snapshot,
+        build_scheduler,
+        job_run_all,
+        _record_run,
+    )
+
+    cfg = load(tmp_path)
+    cache = Cache(tmp_path / "run_all.sqlite3")
+    for jid in ("market_update", "form4_update", "sec13f_update", "earnings_calendar"):
+        monkeypatch.setitem(
+            JOB_FUNCS,
+            jid,
+            lambda cfg=None, cache=None, _id=jid: _record_run(cfg.root, _id, "ok", f"{_id} done"),
+        )
+    monkeypatch.setattr(
+        "src.scheduler.job_daily_report",
+        lambda cfg=None, cache=None, include_ai=True: _record_run(
+            cfg.root,
+            "daily_report",
+            "ok",
+            "report done",
+            extra={"report": "2026-12-28_watchlist.md", "ai_status": "skipped"},
+        ),
+    )
+
+    res = job_run_all(cfg, cache, include_ai=False)
+    assert res["status"] == "ok" and res["report"] == "2026-12-28_watchlist.md"
+    assert set(res["steps"].keys()) == set(JOB_FUNCS.keys())
+
+    sched = build_scheduler(cfg, background=True)
+    sched.start()
+    try:
+        snap = automation_snapshot(tmp_path, scheduler=sched)
+        assert snap["scheduler_active"] is True
+        assert all(j["last_run"] is not None for j in snap["jobs"])
+        assert all(j["next_run"] is not None for j in snap["jobs"])
+    finally:
+        sched.shutdown(wait=False)
+
+
+

@@ -152,7 +152,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/automation":
             from src.scheduler import automation_snapshot
 
-            return self.reply(automation_snapshot())
+            return self.reply(
+                automation_snapshot(scheduler=getattr(self.server, "scheduler", None))
+            )
         if self.path == "/model-status":
             from src.analysis.sentiment import model_status
 
@@ -260,21 +262,36 @@ class Handler(BaseHTTPRequestHandler):
                     return self.reply({"error": str(e)}, 400)
                 except FileNotFoundError as e:
                     return self.reply({"error": str(e)}, 404)
-                return self.reply({"deleted": deleted, "snapshot": automation_snapshot()})
+                return self.reply(
+                    {
+                        "deleted": deleted,
+                        "snapshot": automation_snapshot(
+                            scheduler=getattr(self.server, "scheduler", None)
+                        ),
+                    }
+                )
             if self.path == "/automation/run":
-                from src.scheduler import JOB_FUNCS, automation_snapshot
+                from src.scheduler import JOB_FUNCS, automation_snapshot, job_run_all
 
                 job_id = data.get("job")
-                if not isinstance(job_id, str) or job_id not in JOB_FUNCS:
+                allowed_jobs = {**JOB_FUNCS, "run_all": job_run_all}
+                if not isinstance(job_id, str) or job_id not in allowed_jobs:
                     return self.reply({"error": "未知自动化任务"}, 400)
                 with ANALYSIS_LOCK:
                     cfg = load()
-                    fn = JOB_FUNCS[job_id]
+                    fn = allowed_jobs[job_id]
                     kwargs = {"cfg": cfg, "cache": self.server.cache}
-                    if job_id == "daily_report":
+                    if job_id in ("daily_report", "run_all"):
                         kwargs["include_ai"] = bool(data.get("include_ai", True))
                     entry = fn(**kwargs)
-                return self.reply({"entry": entry, "snapshot": automation_snapshot()})
+                return self.reply(
+                    {
+                        "entry": entry,
+                        "snapshot": automation_snapshot(
+                            scheduler=getattr(self.server, "scheduler", None)
+                        ),
+                    }
+                )
             if self.path == "/data":
                 with self.server.cache.force_refresh(data.get("force") is True):
                     output = query(
@@ -332,6 +349,7 @@ if __name__ == "__main__":
             bg_scheduler = None
     with ThreadingHTTPServer((HOST, PORT), Handler) as server:
         server.cache = Cache(ROOT / "data/cache.sqlite3")
+        server.scheduler = bg_scheduler
         if (
             bg_scheduler is not None
             and os.environ.get("P4_DISABLE_CATCHUP") != "1"
