@@ -596,6 +596,8 @@ function renderSentimentSection(sec,d,err){
    const tagCls=row.label==='正面'?'tag ok':row.label==='负面'?'tag warn':'tag';
    const tag=el('span',row.label+' '+fmt(row.confidence,'%',0),tagCls);
    const body=el('div','','story2-body');
+   const metaParts=[row['发布时间'],row['媒体']].filter(Boolean);
+   if(metaParts.length)body.append(el('span',metaParts.join(' · '),'story2-meta'));
    body.append(/^https?:\/\//i.test(row.原文)?link(row.新闻标题,row.原文):el('span',row.新闻标题));
    if(row.zh)body.append(el('span','机译参考：'+row.zh,'story2-zh'));
    node.append(tag,body);list.append(node);

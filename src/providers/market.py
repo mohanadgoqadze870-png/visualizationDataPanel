@@ -3,6 +3,7 @@ import re
 from datetime import UTC, datetime, timedelta
 from urllib.parse import urljoin
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 from bs4 import BeautifulSoup
@@ -273,14 +274,50 @@ class Market:
 
     def news(self):
         packet = self.finviz()
+        fetched_et = packet[1].fetched_at.astimezone(ZoneInfo("America/New_York")).date()
+        current_date = None
         rows = []
-        for a in html(packet).select("#news-table a.tab-link-news")[:30]:
+        for tr in html(packet).select("#news-table tr"):
+            a = tr.select_one("a.tab-link-news")
+            if not a:
+                continue
+            tds = tr.select("td")
+            pub_time = None
+            if tds:
+                raw_ts = tds[0].get_text(" ", strip=True)
+                parts = raw_ts.split()
+                time_part = None
+                if len(parts) == 2:
+                    d_tok, time_part = parts
+                    if d_tok.lower() == "today":
+                        current_date = fetched_et.isoformat()
+                    else:
+                        try:
+                            current_date = datetime.strptime(d_tok, "%b-%d-%y").date().isoformat()
+                        except ValueError:
+                            current_date = d_tok
+                elif len(parts) == 1:
+                    time_part = parts[0]
+                if current_date and time_part:
+                    try:
+                        hhmm = datetime.strptime(time_part.upper(), "%I:%M%p").strftime("%H:%M")
+                    except ValueError:
+                        hhmm = time_part
+                    pub_time = f"{current_date} {hhmm} ET"
+                elif current_date:
+                    pub_time = f"{current_date} ET"
+            src_el = tr.select_one(".news-link-right span")
+            outlet = src_el.get_text(" ", strip=True).strip("()") if src_el else None
             rows.append(
                 {
+                    "发布时间": pub_time,
+                    "媒体": outlet or None,
                     "新闻标题": a.get_text(" ", strip=True),
                     "原文": urljoin(packet[1].endpoint, a["href"]),
                 }
             )
+            if len(rows) >= 30:
+                break
         return result(packet, rows)
 
     def insiders(self, days=90, as_of=None):

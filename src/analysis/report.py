@@ -132,7 +132,8 @@ def _collect_symbol(cache, cfg, symbol, sources, warnings, *, as_of=None):
     try:
         news_df, meta = market.news()
         _add_source(sources, warnings, meta, f"{symbol} 英文新闻")
-        titles = news_df["新闻标题"].drop_duplicates().tolist()
+        dedup_news = news_df.drop_duplicates(subset=["新闻标题"]).to_dict("records")
+        titles = [r["新闻标题"] for r in dedup_news]
         if titles:
             tags = sentiment.classify(titles)
             counts = {lbl: sum(t[0] == lbl for t in tags) for lbl in sentiment.LABELS}
@@ -141,7 +142,7 @@ def _collect_symbol(cache, cfg, symbol, sources, warnings, *, as_of=None):
                 "total": n,
                 "counts": counts,
                 "net": (counts["正面"] - counts["负面"]) / n * 100,
-                "top_headlines": list(zip(titles[:3], tags[:3], strict=True)),
+                "top_headlines": list(zip(dedup_news[:3], tags[:3], strict=True)),
             }
     except Exception as exc:
         item["errors"].append(f"新闻情绪缺失：{exc}")
@@ -473,8 +474,15 @@ def generate_watchlist_report(
         if sent and sent["top_headlines"]:
             body_lines.append("")
             body_lines.append("**重点英文标题摘录（FinBERT 推理）**：")
-            for title, (lbl, conf) in sent["top_headlines"]:
-                body_lines.append(f"- `{lbl} {conf * 100:.0f}%` {title}")
+            for row, (lbl, conf) in sent["top_headlines"]:
+                title = row["新闻标题"] if isinstance(row, dict) else str(row)
+                pub = row.get("发布时间") if isinstance(row, dict) else None
+                outlet = row.get("媒体") if isinstance(row, dict) else None
+                href = row.get("原文") if isinstance(row, dict) else None
+                meta_bits = [x for x in (pub, outlet) if x]
+                meta_prefix = f" · {' / '.join(meta_bits)}" if meta_bits else ""
+                title_part = f"[{title}]({href})" if href and str(href).startswith(("http://", "https://")) else title
+                body_lines.append(f"- `{lbl} {conf * 100:.0f}%`{meta_prefix} — {title_part}")
 
         if it["errors"]:
             body_lines.append("")

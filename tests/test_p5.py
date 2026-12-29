@@ -559,3 +559,25 @@ def test_scheduler_catch_up_after_overnight_sleep(tmp_path, monkeypatch):
     # Second check right after should NOT re-run
     ran2 = scheduler.catch_up_missed_jobs(cfg, Cache(tmp_path / "c.sqlite3"), now=now_day2)
     assert ran2 == []
+
+
+def test_news_extracts_publish_timestamp_and_outlet(tmp_path):
+    cfg = load(tmp_path)
+    finviz_html = """<html><table class="snapshot-table2"></table>
+    <table id="news-table">
+      <tr><td>Today 08:55PM</td><td><a class="tab-link-news" href="https://example.org/n1">First headline</a><div class="news-link-right"><span>(MarketWatch)</span></div></td></tr>
+      <tr><td>09:15AM</td><td><a class="tab-link-news" href="https://example.org/n2">Second same-day headline</a><div class="news-link-right"><span>(Yahoo Finance)</span></div></td></tr>
+      <tr><td>Dec-26-26 04:04PM</td><td><a class="tab-link-news" href="https://example.org/n3">Older headline</a><div class="news-link-right"><span>(WSJ)</span></div></td></tr>
+    </table></html>"""
+    cache = Cache(tmp_path / "news.sqlite3", httpx.MockTransport(lambda req: httpx.Response(200, text=finviz_html)))
+    df, meta = Market(cfg, cache, "NVDA").news()
+    assert len(df) == 3
+    from zoneinfo import ZoneInfo
+
+    today_et = meta.fetched_at.astimezone(ZoneInfo("America/New_York")).date().isoformat()
+    assert df["发布时间"].tolist() == [
+        f"{today_et} 20:55 ET",
+        f"{today_et} 09:15 ET",
+        "2026-12-26 16:04 ET",
+    ]
+    assert df["媒体"].tolist() == ["MarketWatch", "Yahoo Finance", "WSJ"]
