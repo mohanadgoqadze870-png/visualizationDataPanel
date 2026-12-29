@@ -26,8 +26,12 @@ body{background:var(--canvas);font-variant-numeric:tabular-nums}
 .dialog-foot{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:16px;padding-top:14px;border-top:1px solid var(--line)}
 #keyMsg,#autoMsg{margin:0;font-size:13px;font-weight:600;color:var(--accent)}
 
-/* P4 Automation & Daily Report Dialog */
-.auto-dialog{width:min(980px,95vw);max-height:90vh}
+/* P4 Automation & Daily Report Dialog — single outer vertical scroll, no nested scroll traps */
+.auto-dialog{width:min(1040px,95vw);max-height:92vh;overflow-y:auto;overflow-x:hidden}
+.auto-jobs-fold{margin:8px 0 14px;border:1px solid var(--line);border-radius:11px;background:var(--surface-soft);padding:6px 12px}
+.auto-jobs-fold summary{cursor:pointer;font-size:13px;font-weight:700;color:var(--ink-2);padding:4px 0;user-select:none}
+.auto-jobs-fold summary:hover{color:var(--accent)}
+.auto-jobs-fold .auto-jobs{margin:8px 0 4px}
 .auto-watch-box{padding:12px 14px;border-radius:12px;border:1px solid var(--line);background:var(--surface-soft);margin-bottom:12px;display:grid;gap:9px}
 .auto-watch-head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:13px;color:var(--ink)}
 .auto-watch-chips{justify-content:flex-start}
@@ -52,10 +56,10 @@ body{background:var(--canvas);font-variant-numeric:tabular-nums}
 .auto-reports{display:flex;flex-wrap:wrap;gap:7px;margin-bottom:10px}
 .auto-reports button{padding:5px 10px;font:600 12.5px var(--mono);border-radius:8px;background:var(--surface-soft);border:1px solid var(--line-strong);color:var(--ink-2)}
 .auto-reports button[aria-pressed=true],.auto-reports button:hover{background:var(--mint);border-color:var(--accent);color:var(--accent)}
-.report-preview{max-height:54vh;overflow:auto;padding:14px;border-radius:10px;background:#f7faf9;border:1px solid var(--line);font:12.5px/1.65 var(--mono);white-space:pre-wrap;color:var(--ink);margin:0}
+.report-preview{overflow-x:auto;overflow-y:visible;padding:14px;border-radius:10px;background:#f7faf9;border:1px solid var(--line);font:12.5px/1.65 var(--mono);white-space:pre-wrap;color:var(--ink);margin:0}
 
-/* Rich Editorial Daily Report Reader */
-.report-rich{max-height:58vh;overflow:auto;padding:20px 24px;border-radius:12px;background:var(--surface);border:1px solid var(--line);color:var(--ink);line-height:1.7;font-size:14px}
+/* Rich Editorial Daily Report Reader — flows naturally inside .auto-dialog (1 vertical scrollbar only) */
+.report-rich{overflow:visible;padding:20px 24px;border-radius:12px;background:var(--surface);border:1px solid var(--line);color:var(--ink);line-height:1.7;font-size:14px}
 .report-rich h1{font-size:21px;margin:0 0 12px;padding-bottom:10px;border-bottom:2px solid var(--ink);letter-spacing:-.3px}
 .report-rich h2{font-size:16px;margin:20px 0 10px;padding:6px 10px;border-left:4px solid var(--accent);background:#f3f8f6;border-radius:0 8px 8px 0;color:var(--ink)}
 .report-rich h3{font-size:15px;margin:16px 0 8px;color:var(--accent);font-weight:700}
@@ -67,7 +71,7 @@ body{background:var(--canvas);font-variant-numeric:tabular-nums}
 .report-rich code{font:600 12px var(--mono);padding:1px 6px;border-radius:5px;background:#eef3f2;color:var(--ink)}
 .report-rich code.sent-pos{background:var(--up-bg);color:var(--up)}
 .report-rich code.sent-neg{background:var(--down-bg);color:var(--down)}
-.report-rich .scroll{max-height:360px;margin:10px 0 14px;border:1px solid var(--line);border-radius:10px}
+.report-rich .scroll{max-height:none;overflow-x:auto;overflow-y:visible;margin:10px 0 14px;border:1px solid var(--line);border-radius:10px}
 .report-rich table{font-size:13px}
 .report-rich td,.report-rich th{padding:8px 10px}
 .report-rich td:nth-child(2){white-space:normal;min-width:120px}
