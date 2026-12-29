@@ -138,10 +138,26 @@ def _collect_symbol(cache, cfg, symbol, sources, warnings, *, as_of=None):
             tags = sentiment.classify(titles)
             counts = {lbl: sum(t[0] == lbl for t in tags) for lbl in sentiment.LABELS}
             n = len(tags)
+            pub_dates = []
+            for r in dedup_news:
+                raw_ts = str(r.get("发布时间") or "").strip()
+                m = re.match(r"^(\d{4}-\d{2}-\d{2})", raw_ts)
+                if m:
+                    dt_obj = parse_trade_date(m.group(1), as_of=ref_day)
+                    if dt_obj is not None:
+                        pub_dates.append(dt_obj)
+            latest_news_date = max(pub_dates) if pub_dates else None
+            lag_days = (
+                max(0, (ref_day - latest_news_date).days)
+                if latest_news_date is not None
+                else None
+            )
             item["sentiment"] = {
                 "total": n,
                 "counts": counts,
                 "net": (counts["正面"] - counts["负面"]) / n * 100,
+                "latest_date": latest_news_date.isoformat() if latest_news_date else None,
+                "lag_days": lag_days,
                 "top_headlines": list(zip(dedup_news[:3], tags[:3], strict=True)),
             }
     except Exception as exc:
@@ -267,8 +283,13 @@ def _build_signals(items, macro_series, port_summary):
         sent = it.get("sentiment")
         if sent and abs(sent["net"]) >= 15:
             direction = "偏积极" if sent["net"] > 0 else "偏谨慎"
+            lag_note = (
+                f"；**注意：最新新闻已滞后 {sent['lag_days']} 天（{sent['latest_date']}），非近一周舆情**"
+                if sent.get("lag_days") is not None and sent["lag_days"] >= 7
+                else ""
+            )
             signals.append(
-                f"**舆情倾向明显（{sym}）**：近 {sent['total']} 条英文标题净情绪 {_signed(sent['net'], '%', 1)}（{direction}）。"
+                f"**舆情倾向明显（{sym}）**：近 {sent['total']} 条英文标题净情绪 {_signed(sent['net'], '%', 1)}（{direction}{lag_note}）。"
             )
 
     # Macro CPI watch
@@ -436,9 +457,14 @@ def generate_watchlist_report(
         if sent:
             c = sent["counts"]
             small_note = "；**样本不足 5 条，统计代表性弱**" if sent["total"] < 5 else ""
+            lag_note = (
+                f"；**最新新闻距今已 {sent['lag_days']} 天（{sent['latest_date']}），非近一周舆情**"
+                if sent.get("lag_days") is not None and sent["lag_days"] >= 7
+                else ""
+            )
             body_lines.append(
                 f"| **新闻情绪 (FinBERT)** | 样本 {sent['total']} 条英文标题：正面 {c['正面']} / 负面 {c['负面']} / 中性 {c['中性']}，"
-                f"净情绪 **{_signed(sent['net'], '%', 1)}**（仅识别英文标题字面语气{small_note}） |"
+                f"净情绪 **{_signed(sent['net'], '%', 1)}**（仅识别英文标题字面语气{small_note}{lag_note}） |"
             )
         else:
             body_lines.append("| **新闻情绪 (FinBERT)** | 数据缺失 |")

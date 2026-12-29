@@ -552,6 +552,23 @@ function renderPeersSection(sec,d,err){
  table(sec,'同业核心财务横评',['股票','当前市盈率','预期市盈率','市销率','净利率','ROE','52 周涨跌'],rows,{sub:'中位数仅纳入有效观测值，缺失值显示为 —'});
 }
 
+function newsFreshness(rows){
+ if(!Array.isArray(rows)||!rows.length)return null;
+ let latestDate='',latestText='';
+ for(const r of rows){
+  const raw=String(r['发布时间']||'').trim();
+  const m=/^(\d{4}-\d{2}-\d{2})/.exec(raw);
+  if(!m)continue;
+  if(!latestDate||m[1]>latestDate){latestDate=m[1];latestText=raw}
+ }
+ if(!latestDate)return null;
+ const latestMs=Date.parse(latestDate+'T00:00:00Z');
+ const now=new Date();
+ const todayMs=Date.UTC(now.getUTCFullYear(),now.getUTCMonth(),now.getUTCDate());
+ const lagDays=Math.max(0,Math.floor((todayMs-latestMs)/86400000));
+ return {latestDate,latestText,lagDays,staleNews:lagDays>=7};
+}
+
 function renderSentimentSection(sec,d,err){
  if(err||!d){
   sec.append(el('div',err||'新闻情绪暂不可用。','empty-note'));
@@ -561,10 +578,16 @@ function renderSentimentSection(sec,d,err){
  const pos=d.counts['正面']||0,neg=d.counts['负面']||0,neu=d.counts['中性']||0;
  const net=(pos-neg)/n*100;
  const hasZh=d.rows.some(r=>r.zh);
+ const fresh=newsFreshness(d.rows);
 
  const smallSample=d.rows.length<5;
+ const sampleSub=fresh?.staleNews
+  ?'最新 '+fresh.latestDate+'（已滞后 '+fresh.lagDays+' 天）'
+  :smallSample
+   ?'不足 5 条，占比易剧烈波动'
+   :(fresh?'最新 '+fresh.latestDate+' · 最多 30 条英文标题':'最新最多 30 条英文标题');
  kpiGrid(sec,[
-  {label:'去重标题样本',value:d.rows.length+' 条',valTone:smallSample?'warn-val':'',delta:smallSample?'样本偏少参考性弱':'净情绪 '+signedPct(net,1),deltaTone:smallSample?'warn':(net>=10?'up':net<=-10?'down':'neutral'),sub:smallSample?'不足 5 条，占比易剧烈波动':'最新最多 30 条英文标题',tip:'净情绪 =（正面 − 负面）÷ 总条数，衡量标题字面舆情倾向；样本少于 5 条时统计代表性较弱。'},
+  {label:'去重标题样本',value:d.rows.length+' 条',valTone:(smallSample||fresh?.staleNews)?'warn-val':'',delta:fresh?.staleNews?'最新滞后 '+fresh.lagDays+' 天':smallSample?'样本偏少参考性弱':'净情绪 '+signedPct(net,1),deltaTone:(smallSample||fresh?.staleNews)?'warn':(net>=10?'up':net<=-10?'down':'neutral'),sub:sampleSub,tip:'净情绪 =（正面 − 负面）÷ 总条数，衡量标题字面舆情倾向；若样本少于 5 条或最新新闻距今超过 7 天，代表性显著下降。'},
   {label:'正面情绪',value:pct(pos/n*100,1),valTone:pos>0?'up':'',delta:pos+' 条',deltaTone:'up',sub:'措辞偏积极或利好',tip:'FinBERT 判为 Positive 的英文新闻标题占比。'},
   {label:'负面情绪',value:pct(neg/n*100,1),valTone:neg>0?'down':'',delta:neg+' 条',deltaTone:'down',sub:'措辞偏风险或利空',tip:'FinBERT 判为 Negative 的英文新闻标题占比。'},
   {label:'中性陈述',value:pct(neu/n*100,1),delta:neu+' 条',deltaTone:'neutral',sub:'客观事实或常规公告',tip:'无明显褒贬倾向的客观报道占比。'}
@@ -1193,13 +1216,16 @@ const pageRenderers={
   if(Number.isFinite(unemp))macroParts.push('失业率 '+pct(unemp));
 
   const smallSent=sData&&totalN<5;
+  const fresh=newsFreshness(sData?.rows);
+  const staleNews=Boolean(fresh?.staleNews);
   renderTakeaway({
-   tone:(Number.isFinite(cpi)&&cpi>2.8)||smallSent||(net!==null&&net<=-15)?'warn':(net!==null&&net>=15?'up':''),
+   tone:(Number.isFinite(cpi)&&cpi>2.8)||smallSent||staleNews||(net!==null&&net<=-15)?'warn':(net!==null&&net>=15?'up':''),
    pill:'微观舆情 × 宏观背景',
    headline:symbol+' 标题舆情'+moodTxt+(net!==null?'（净情绪 '+signedPct(net,1)+'）':'')+(macroParts.length?'　|　美国宏观：'+macroParts.join(' · '):''),
-   body:'将个股短期新闻情绪与美国宏观周期并置观察：FinBERT 仅评估最近最多 30 条英文标题字面语气，不反映正文与预期差；'+(smallSent?'当前仅抓取到 '+totalN+' 条英文新闻，样本过少不具统计代表性；':'')+'宏观利率与 CPI 相对 2.0% 目标的偏离度决定整体权益估值水位与贴现率环境。',
+   body:'将个股短期新闻情绪与美国宏观周期并置观察：FinBERT 仅评估最近最多 30 条英文标题字面语气，不反映正文与预期差；'+(staleNews?'注意：最新一条英文新闻发布于 '+fresh.latestText+'（距今已 '+fresh.lagDays+' 天），该期间媒体覆盖稀疏，不代表近期实时舆情；':'')+(smallSent?'当前仅抓取到 '+totalN+' 条英文新闻，样本过少不具统计代表性；':'')+'宏观利率与 CPI 相对 2.0% 目标的偏离度决定整体权益估值水位与贴现率环境。',
    tags:[
     ...(net!==null?[{text:'个股净情绪 '+signedPct(net,1),kind:net>=10?'good':net<=-10?'bad':''}]:[]),
+    ...(staleNews?[{text:'最新新闻已滞后 '+fresh.lagDays+' 天（'+fresh.latestDate+'），非近一周舆情',kind:'caution'}]:[]),
     ...(smallSent?[{text:'舆情样本偏少（仅 '+totalN+' 条）',kind:'caution'}]:[]),
     ...(Number.isFinite(cpi)?[{text:'CPI 偏离 2% 目标 '+signed(cpi-2,' pct',2),kind:cpi>2.5?'caution':'good'}]:[]),
     ...(Number.isFinite(fed)&&Number.isFinite(cpi)?[{text:'简易实际利率 '+signed(fed-cpi,'%',2),kind:''}]:[]),
