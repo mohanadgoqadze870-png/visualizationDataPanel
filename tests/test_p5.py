@@ -80,24 +80,36 @@ def test_fuzzy_symbol_search_cn_en_typo(tmp_path):
 
 
 def test_finbert_first_run_auto_download(tmp_path):
-    from src.analysis.sentiment import ensure_model
+    from src.analysis.sentiment import ensure_model, model_status
 
     calls = []
+    stub_cfg = json.dumps({"model_type": "bert", "id2label": {"0": "positive"}}).encode()
+    stub_tok = json.dumps({"version": "1.0", "model": {"type": "WordPiece", "vocab": {"[UNK]": 0}}}).encode()
+    stub_onnx = b"\x08\x07\x12\x07pytorch" + b"\x01" * 200
+    small_limits = {"config.json": 10, "tokenizer.json": 10, "model.onnx": 50}
 
     def handler(req):
-        calls.append(str(req.url))
-        return httpx.Response(200, content=b"stub-model-bytes")
+        u = str(req.url)
+        calls.append(u)
+        if u.endswith("config.json"):
+            return httpx.Response(200, content=stub_cfg)
+        if u.endswith("tokenizer.json"):
+            return httpx.Response(200, content=stub_tok)
+        return httpx.Response(200, content=stub_onnx)
 
     folder = tmp_path / "finbert"
-    ensure_model(folder, transport=httpx.MockTransport(handler))
+    ensure_model(folder, transport=httpx.MockTransport(handler), min_sizes=small_limits)
     assert len(calls) == 3
-    assert (folder / "model.onnx").read_bytes() == b"stub-model-bytes"
-    # Second call should use existing files with zero HTTP requests
-    ensure_model(folder, transport=httpx.MockTransport(lambda req: pytest.fail("should not download twice")))
-    from src.analysis.sentiment import model_status
-
+    assert (folder / "model.onnx").read_bytes() == stub_onnx
+    # Second call should use existing valid files with zero HTTP requests
+    ensure_model(
+        folder,
+        transport=httpx.MockTransport(lambda req: pytest.fail("should not download twice")),
+        min_sizes=small_limits,
+    )
+    # Real production thresholds reject tiny stubs -> must NOT falsely claim ready
     st = model_status(folder)
-    assert st["state"] == "ready" and st["percent"] == 100.0
+    assert st["state"] == "error" and "损坏" in st["error"]
 
 
 def test_query_berkshire_diff_end_to_end(tmp_path):
@@ -851,13 +863,15 @@ def test_round4_relevance_preferred_dwac_fake_key_split_guard_and_model_bytes(tm
     from src.analysis.sentiment import model_status
     from src.config import save_credentials
 
-    # 1. Model status reports real non-zero on-disk byte counts when ready
+    # 1. Model status reports real non-zero on-disk byte counts when valid & ready
     mdir = tmp_path / "finbert"
     mdir.mkdir()
-    for name in ("config.json", "tokenizer.json", "model.onnx"):
-        (mdir / name).write_bytes(b"x" * 100)
+    (mdir / "config.json").write_text(json.dumps({"model_type": "bert", "pad": "x" * 120}), encoding="utf8")
+    (mdir / "tokenizer.json").write_text(json.dumps({"version": "1.0", "model": {"pad": "x" * 10500}}), encoding="utf8")
+    (mdir / "model.onnx").write_bytes(b"\x08\x07" + b"\x01" * 10_000_050)
+    expected_bytes = sum((mdir / n).stat().st_size for n in ("config.json", "tokenizer.json", "model.onnx"))
     st = model_status(mdir)
-    assert st["state"] == "ready" and st["downloaded"] == 300 and st["total"] == 300
+    assert st["state"] == "ready" and st["downloaded"] == expected_bytes and st["total"] == expected_bytes
 
     # 2. Index / futures ticker gives helpful ETF hint
     cfg = load(tmp_path)
@@ -1245,4 +1259,139 @@ def test_round6_intraday_bar_excluded_and_job_status_and_truncation_and_retentio
     removed = report.prune_old_reports(tmp_path, keep_days=90, keep_min=2, as_of=date(2026, 12, 29))
     assert "2026-01-01_watchlist.md" in removed and "2026-02-01_watchlist.md" in removed
     assert (rep_dir / "2026-12-27_watchlist.md").is_file()
+
+
+def test_round6b_corruption_self_healing_and_strict_param_types(tmp_path):
+    """Round 6b: FinBERT corrupt quarantine, SEC cache self-heal, .env numeric fallback, strict 400 param types, watchlist/status quarantine."""
+    import time
+    from datetime import date
+
+    from src.analysis.sentiment import ensure_model, model_status
+    from src.config import save_credentials
+    from src.providers.edgar import Edgar
+    from src.scheduler import automation_snapshot, status_path
+    from src.storage.watchlist import load_watchlist_with_status, save_watchlist, watchlist_path
+
+    # 1. FinBERT corrupt/empty files must NOT claim ready; ensure_model quarantines and re-downloads; truncated download rejected
+    mdir = tmp_path / "finbert_corrupt"
+    mdir.mkdir()
+    (mdir / "config.json").write_bytes(b"")
+    (mdir / "tokenizer.json").write_bytes(b"not-json-garbage")
+    (mdir / "model.onnx").write_bytes(b"<html>404</html>")
+    st_bad = model_status(mdir)
+    assert st_bad["state"] == "error" and "损坏" in st_bad["error"]
+
+    stub_cfg = json.dumps({"model_type": "bert", "pad": "a" * 100}).encode()
+    stub_tok = json.dumps({"version": "1.0", "model": {"pad": "b" * 100}}).encode()
+    stub_onnx = b"\x08\x07\x12\x07pytorch" + b"\x02" * 200
+    small_limits = {"config.json": 20, "tokenizer.json": 20, "model.onnx": 50}
+
+    # Truncated Content-Length must fail & NOT save partial file
+    with pytest.raises(Unavailable, match="下载截断"):
+        ensure_model(
+            mdir,
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(200, content=b"short", headers={"Content-Length": "9999"})
+            ),
+            min_sizes=small_limits,
+        )
+    # Existing corrupt files were quarantined to .corrupt.* backups
+    assert any(".corrupt." in p.name for p in mdir.iterdir())
+
+    def good_model_handler(req):
+        u = str(req.url)
+        if u.endswith("config.json"):
+            return httpx.Response(200, content=stub_cfg)
+        if u.endswith("tokenizer.json"):
+            return httpx.Response(200, content=stub_tok)
+        return httpx.Response(200, content=stub_onnx)
+
+    ensure_model(mdir, transport=httpx.MockTransport(good_model_handler), min_sizes=small_limits)
+    assert (mdir / "model.onnx").read_bytes() == stub_onnx
+
+    # 2. SEC cache corruption self-heals on submissions JSON & Form 4 XML
+    save_credentials({"SEC_USER_AGENT": "Test User test@example.org"}, root=tmp_path)
+    cfg = load(tmp_path)
+    with database(cfg.db):
+        pass
+    sub_url = "https://data.sec.gov/submissions/CIK0001045810.json"
+    xml_url = "https://www.sec.gov/Archives/edgar/data/1045810/000101/f4.xml"
+    fetches = {"sub": 0, "xml": 0}
+
+    def sec_heal_handler(req):
+        u = str(req.url)
+        if u == sub_url:
+            fetches["sub"] += 1
+            return httpx.Response(
+                200,
+                json={
+                    "filings": {
+                        "recent": {
+                            "form": ["4"],
+                            "primaryDocument": ["f4.xml"],
+                            "accessionNumber": ["0001-01"],
+                            "reportDate": ["2026-12-20"],
+                            "filingDate": ["2026-12-22"],
+                        }
+                    }
+                },
+            )
+        if u == xml_url:
+            fetches["xml"] += 1
+            return httpx.Response(
+                200,
+                text='<ownershipDocument><reportingOwner><reportingOwnerId><rptOwnerCik>1</rptOwnerCik><rptOwnerName>CEO</rptOwnerName></reportingOwnerId></reportingOwner><nonDerivativeTransaction><transactionDate><value>2026-12-20</value></transactionDate><transactionCoding><transactionCode>S</transactionCode></transactionCoding><transactionAmounts><transactionShares><value>100</value></transactionShares></transactionAmounts></nonDerivativeTransaction></ownershipDocument>',
+            )
+        return httpx.Response(404)
+
+    cache = Cache(tmp_path / "sec_heal.sqlite3", httpx.MockTransport(sec_heal_handler))
+    # Inject garbage bytes into cache for BOTH submissions JSON and 7-day Form 4 XML
+    with sqlite3.connect(cache.path) as db:
+        db.execute("INSERT INTO responses VALUES (?,?,?)", (sub_url, time.time(), b"{broken-json"))
+        db.execute("INSERT INTO responses VALUES (?,?,?)", (xml_url, time.time(), b"<not-valid-xml"))
+    df_f4, _ = Edgar(cfg, cache, "NVDA").form4(days=90, as_of=date(2026, 12, 29))
+    assert fetches["sub"] == 1 and fetches["xml"] == 1 and len(df_f4) == 1
+
+    # 3. Corrupted .env numeric values never crash load() or save_credentials()
+    (tmp_path / ".env").write_text("SEC_RPS=abc\nFMP_DAILY_LIMIT=1.5\n", encoding="utf8")
+    cfg_bad = load(tmp_path)
+    assert cfg_bad.sec_rps == 5 and cfg_bad.fmp_daily_limit == 250 and len(cfg_bad.warnings) == 2
+    save_credentials({"SEC_USER_AGENT": "Recover User rec@example.org"}, root=tmp_path)
+    assert load(tmp_path).credentials["SEC_USER_AGENT"] == "Recover User rec@example.org"
+
+    # 4. Bad parameter types & booleans rejected with Unavailable (-> HTTP 400), never 500 or silent bool->1
+    for bad_params in (
+        {"module": "portfolio", "symbols": ["NVDA", "AAPL"]},
+        {"module": "portfolio", "symbols": 12345},
+        {"module": "portfolio", "symbols": "NVDA,AAPL", "method": ["risk"]},
+        {"module": "valuation", "symbol": "NVDA", "growth": [8]},
+        {"module": "valuation", "symbol": "NVDA", "growth": True},
+        {"module": "valuation", "symbol": "NVDA", "discount": float("nan")},
+        {"module": "backtest", "symbol": "NVDA", "fee_bps": True},
+        {"module": "backtest", "symbol": "NVDA", "fee_bps": -5},
+        {"module": "backtest", "symbol": "NVDA", "window": ["5/15"]},
+    ):
+        with pytest.raises(Unavailable):
+            analyze(cache, cfg_bad, bad_params)
+    with pytest.raises(Unavailable):
+        p1.query(cache, cfg_bad, "NVDA", ["prices"])
+
+    # 5. Corrupted watchlist.json & automation_status.json are quarantined (not silently wiped) and emit warnings
+    wl_file = watchlist_path(tmp_path)
+    wl_file.parent.mkdir(parents=True, exist_ok=True)
+    wl_file.write_text("{corrupt-watchlist", encoding="utf8")
+    syms, wl_warn = load_watchlist_with_status(tmp_path)
+    assert syms == ["NVDA", "AAPL", "MSFT"]
+    assert wl_warn and "watchlist.json 损坏" in wl_warn
+    assert any(p.name.startswith("watchlist.json.corrupt.") for p in wl_file.parent.iterdir())
+    # Saving new watchlist preserves the quarantined backup
+    save_watchlist(["NVDA", "TSM"], tmp_path)
+    assert any(p.name.startswith("watchlist.json.corrupt.") for p in wl_file.parent.iterdir())
+
+    st_file = status_path(tmp_path)
+    st_file.write_text("{corrupt-status", encoding="utf8")
+    snap = automation_snapshot(tmp_path)
+    assert snap.get("warning") and "automation_status.json 损坏" in snap["warning"]
+    assert any(p.name.startswith("automation_status.json.corrupt.") for p in st_file.parent.iterdir())
+
 

@@ -253,5 +253,14 @@ class Cache:
             except Unavailable as exc:
                 self.errors[public] = (time.monotonic() + 90, str(exc))
                 if old:
-                    return pack(*old, "过期缓存", str(exc))
+                    stale_ok = bool(old[1])
+                    if stale_ok and valid is not None:
+                        try:
+                            stale_ok = bool(valid(_CachedResponse(old[1])))
+                        except Exception:
+                            stale_ok = False
+                    if stale_ok:
+                        return pack(*old, "过期缓存", str(exc))
+                    with sqlite3.connect(self.path) as db:
+                        db.execute("DELETE FROM responses WHERE url=?", (public,))
                 raise

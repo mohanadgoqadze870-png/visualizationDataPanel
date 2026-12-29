@@ -12,7 +12,7 @@ from src.providers.edgar import Edgar
 from src.providers import horizon
 from src.storage.cache import Cache, Unavailable
 from src.storage.db import atomic_write_text, database
-from src.storage.watchlist import load_watchlist, save_watchlist
+from src.storage.watchlist import load_watchlist_with_status, save_watchlist
 
 os.environ.setdefault("MPLCONFIGDIR", str(ROOT / "data/mpl"))
 ANALYSIS_LOCK = threading.Lock()
@@ -67,6 +67,8 @@ def query(cache, cfg, symbol, field):
         )
     if not isinstance(symbol, str) or not re.fullmatch(r"[A-Z][A-Z0-9.-]{0,9}", symbol):
         raise Unavailable("股票代码格式不正确")
+    if not isinstance(field, str):
+        raise Unavailable("未知的数据类型")
     provider = Edgar(cfg, cache, symbol)
     if field in SERIES:
         df, m = provider.fred(field)
@@ -136,7 +138,11 @@ class Handler(BaseHTTPRequestHandler):
             snap = horizon.snapshot()
             return self.reply(snap, 503 if "error" in snap else 200)
         if self.path == "/watchlist":
-            return self.reply({"symbols": load_watchlist()})
+            syms, warn = load_watchlist_with_status()
+            payload = {"symbols": syms}
+            if warn:
+                payload["warning"] = warn
+            return self.reply(payload)
         if self.path.startswith("/search"):
             from src.providers.symbols import search_symbols
 
@@ -171,6 +177,7 @@ class Handler(BaseHTTPRequestHandler):
                     "token": TOKEN,
                     "enabled": {k: bool(v) for k, v in cfg.credentials.items()},
                     "ai": {"base_url": cfg.base_url, "model": cfg.model},
+                    **({"warnings": list(cfg.warnings)} if cfg.warnings else {}),
                 }
             )
         self.reply({}, 404)
@@ -247,7 +254,7 @@ class Handler(BaseHTTPRequestHandler):
                 from src.scheduler import JOB_FUNCS, automation_snapshot
 
                 job_id = data.get("job")
-                if job_id not in JOB_FUNCS:
+                if not isinstance(job_id, str) or job_id not in JOB_FUNCS:
                     return self.reply({"error": "未知自动化任务"}, 400)
                 with ANALYSIS_LOCK:
                     cfg = load()

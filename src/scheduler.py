@@ -17,11 +17,12 @@ from src.config import ROOT, load
 from src.providers.edgar import Edgar
 from src.providers.market import Market
 from src.storage.cache import Cache
-from src.storage.db import atomic_write_text, database
-from src.storage.watchlist import load_watchlist
+from src.storage.db import atomic_write_text, database, quarantine_corrupt_file
+from src.storage.watchlist import load_watchlist, load_watchlist_with_status
 
 US_EASTERN = ZoneInfo("America/New_York")
 LOG = logging.getLogger("vdp.scheduler")
+_STATUS_WARNINGS: dict[Path, str] = {}
 
 JOB_SPECS = [
     {
@@ -68,14 +69,24 @@ def status_path(root=None) -> Path:
 
 def load_status(root=None) -> dict:
     path = status_path(root)
-    if path.is_file():
-        try:
-            data = json.loads(path.read_text(encoding="utf8"))
-            if isinstance(data, dict):
-                return data
-        except Exception:
-            pass
-    return {"jobs": {}, "updated_at": None}
+    if not path.is_file():
+        out = {"jobs": {}, "updated_at": None}
+        if path in _STATUS_WARNINGS:
+            out["warning"] = _STATUS_WARNINGS[path]
+        return out
+    try:
+        data = json.loads(path.read_text(encoding="utf8"))
+        if isinstance(data, dict) and isinstance(data.get("jobs", {}), dict):
+            _STATUS_WARNINGS.pop(path, None)
+            return data
+        raise ValueError("JSON 结构异常")
+    except Exception as exc:
+        backup = quarantine_corrupt_file(path)
+        bak_note = f"并已隔离备份至 {backup.name}" if backup else ""
+        msg = f"自动化状态文件 automation_status.json 损坏（{type(exc).__name__}）{bak_note}，已重置任务记录"
+        LOG.warning(msg)
+        _STATUS_WARNINGS[path] = msg
+        return {"jobs": {}, "updated_at": None, "warning": msg}
 
 
 def _record_run(root, job_id, status, summary, warnings=(), extra=None):
@@ -91,8 +102,10 @@ def _record_run(root, job_id, status, summary, warnings=(), extra=None):
         entry.update(extra)
     data.setdefault("jobs", {})[job_id] = entry
     data["updated_at"] = now
+    data.pop("warning", None)
     path = status_path(root)
     atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2))
+    _STATUS_WARNINGS.pop(path, None)
     return entry
 
 
@@ -426,6 +439,8 @@ def build_scheduler(cfg=None, *, background=False, include_ai=True):
 def automation_snapshot(root=None):
     base = ROOT if root is None else Path(root)
     state = load_status(base)
+    wl, wl_warn = load_watchlist_with_status(base)
+    snap_warnings = [w for w in (state.get("warning"), wl_warn) if w]
     jobs = []
     for spec in JOB_SPECS:
         rec = state.get("jobs", {}).get(spec["id"], {})
@@ -441,13 +456,17 @@ def automation_snapshot(root=None):
                 "warnings": rec.get("warnings", []),
             }
         )
-    return {
+    out = {
         "timezone": "America/New_York (美东时间)",
-        "watchlist": load_watchlist(base),
+        "watchlist": wl,
         "jobs": jobs,
         "reports": list_reports(base)[:14],
         "updated_at": state.get("updated_at"),
     }
+    if snap_warnings:
+        out["warnings"] = snap_warnings
+        out["warning"] = " · ".join(snap_warnings)
+    return out
 
 
 def main(argv=None):

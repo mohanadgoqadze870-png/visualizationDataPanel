@@ -1,8 +1,12 @@
+import logging
 import os
 import sqlite3
 import tempfile
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
+
+LOG = logging.getLogger("vdp.storage")
 
 TABLES = {
     "filings": "监管文件",
@@ -11,6 +15,25 @@ TABLES = {
     "financial_snapshots": "财务快照",
     "sources": "来源记录",
 }
+
+
+def quarantine_corrupt_file(path) -> Path | None:
+    """Rename a corrupted local state file to <name>.corrupt.<timestamp> so it is never silently wiped."""
+    target = Path(path)
+    if not target.is_file():
+        return None
+    stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
+    dest = target.with_name(f"{target.name}.corrupt.{stamp}")
+    i = 1
+    while dest.exists():
+        i += 1
+        dest = target.with_name(f"{target.name}.corrupt.{stamp}_{i}")
+    try:
+        os.replace(target, dest)
+        LOG.warning("检测到损坏文件，已隔离备份：%s -> %s", target, dest)
+        return dest
+    except OSError:
+        return None
 
 
 def atomic_write_text(path, text: str) -> None:

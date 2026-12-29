@@ -1,13 +1,16 @@
 import json
+import logging
 import re
 from datetime import UTC, datetime
 from pathlib import Path
 
 from src.config import ROOT
-from src.storage.db import atomic_write_text
+from src.storage.db import atomic_write_text, quarantine_corrupt_file
 
+LOG = logging.getLogger("vdp.watchlist")
 DEFAULT_WATCHLIST = ["NVDA", "AAPL", "MSFT"]
 TICKER_RE = re.compile(r"^[A-Z][A-Z0-9.-]{0,9}$")
+_LAST_WARNINGS: dict[Path, str] = {}
 
 
 def normalize_symbols(symbols):
@@ -37,16 +40,30 @@ def watchlist_path(root=None):
     return Path(ROOT if root is None else root) / "data" / "watchlist.json"
 
 
-def load_watchlist(root=None):
+def load_watchlist_with_status(root=None) -> tuple[list[str], str | None]:
     path = watchlist_path(root)
     if not path.is_file():
-        return list(DEFAULT_WATCHLIST)
+        return list(DEFAULT_WATCHLIST), _LAST_WARNINGS.get(path)
     try:
         payload = json.loads(path.read_text(encoding="utf8"))
         symbols = payload.get("symbols") if isinstance(payload, dict) else payload
-        return normalize_symbols(symbols)
-    except Exception:
-        return list(DEFAULT_WATCHLIST)
+        cleaned = normalize_symbols(symbols)
+        _LAST_WARNINGS.pop(path, None)
+        return cleaned, None
+    except Exception as exc:
+        backup = quarantine_corrupt_file(path)
+        bak_note = f"并已隔离备份至 {backup.name}" if backup else ""
+        msg = (
+            f"自选股文件 watchlist.json 损坏（{type(exc).__name__}）{bak_note}，"
+            f"已临时回退默认列表（{', '.join(DEFAULT_WATCHLIST)}）"
+        )
+        LOG.warning(msg)
+        _LAST_WARNINGS[path] = msg
+        return list(DEFAULT_WATCHLIST), msg
+
+
+def load_watchlist(root=None):
+    return load_watchlist_with_status(root)[0]
 
 
 def save_watchlist(symbols, root=None):
@@ -57,6 +74,7 @@ def save_watchlist(symbols, root=None):
         "updated_at": datetime.now(UTC).isoformat(),
     }
     atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2))
+    _LAST_WARNINGS.pop(path, None)
     return cleaned
 
 

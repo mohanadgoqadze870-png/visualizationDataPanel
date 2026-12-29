@@ -1,4 +1,5 @@
 import json
+import math
 import re
 from datetime import datetime, UTC
 import pandas as pd
@@ -9,6 +10,20 @@ from . import valuation, peers, sentiment, macro, backtest, portfolio
 
 _symbol_keywords = sentiment.symbol_keywords
 _headline_is_direct = sentiment.headline_is_direct
+
+
+def _parse_float(raw, name: str, default: float) -> float:
+    if raw is None:
+        return float(default)
+    if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+        raise Unavailable(f"{name} 参数格式不正确")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        raise Unavailable(f"{name} 参数格式不正确") from None
+    if not math.isfinite(val):
+        raise Unavailable(f"{name} 参数格式不正确")
+    return val
 
 
 def ticker(value):
@@ -65,8 +80,12 @@ def analyze(cache, cfg, params):
 
     if module == "valuation":
         inputs = [
-            float(params.get(k, v))
-            for k, v in (("growth", 8), ("discount", 10), ("terminal", 2.5))
+            _parse_float(params.get(k), label, v)
+            for k, label, v in (
+                ("growth", "增长率", 8),
+                ("discount", "折现率", 10),
+                ("terminal", "永续增长率", 2.5),
+            )
         ]
         values = stats(symbol)
         historical = price(symbol, False)
@@ -163,18 +182,23 @@ def analyze(cache, cfg, params):
         result = dict(series=series)
     elif module == "backtest":
         pair = params.get("window", "5/15")
-        if pair not in ("3/10", "5/15", "10/20"):
+        if not isinstance(pair, str) or pair not in ("3/10", "5/15", "10/20"):
             raise Unavailable("请选择可用的均线组合")
-        try:
-            fee_bps = float(params.get("fee_bps", 0))
-        except (TypeError, ValueError):
-            raise Unavailable("交易成本参数格式不正确")
+        fee_bps = _parse_float(params.get("fee_bps"), "交易成本", 0)
+        if not (0 <= fee_bps <= 500):
+            raise Unavailable("交易成本参数必须在 0–500 bps 之间")
         result = backtest.simulate(price(symbol), *map(int, pair.split("/")), fee_bps=fee_bps)
     elif module == "portfolio":
+        raw_syms = params.get("symbols", "NVDA,AAPL,MSFT")
+        if not isinstance(raw_syms, str):
+            raise Unavailable("symbols 参数格式不正确，请传入逗号分隔的股票代码字符串")
+        method = params.get("method", "risk")
+        if not isinstance(method, str) or method not in ("risk", "hrp", "equal"):
+            raise Unavailable("请选择可用的组合配置方法（risk / hrp / equal）")
         symbols = list(
             dict.fromkeys(
                 ticker(t.strip().upper())
-                for t in params.get("symbols", "NVDA,AAPL,MSFT").split(",")
+                for t in raw_syms.split(",")
                 if t.strip()
             )
         )
@@ -213,7 +237,7 @@ def analyze(cache, cfg, params):
             dropped = valid_series.pop(drop_idx)
             warnings.append(f"已剔除 {dropped.name}（与其他标的共同交易日不足 21 天）")
         panel = pd.concat(valid_series, axis=1)
-        result = portfolio.risk(panel, params.get("method", "risk"))
+        result = portfolio.risk(panel, method)
     else:
         raise Unavailable("未知模块")
     return dict(

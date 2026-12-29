@@ -1,6 +1,9 @@
+import json
+import logging
 import os
 import re
 import threading
+from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -11,6 +14,7 @@ import numpy as np
 from src.config import ROOT
 from src.storage.cache import Unavailable
 
+LOG = logging.getLogger("vdp.sentiment")
 LABELS = ["正面", "负面", "中性"]
 
 _LEGAL_STOPWORDS = {
@@ -82,6 +86,12 @@ MODEL_FILES = {
     "model.onnx": "onnx/model_quantized.onnx",
 }
 
+MIN_MODEL_SIZES = {
+    "config.json": 100,
+    "tokenizer.json": 10_000,
+    "model.onnx": 10_000_000,
+}
+
 _STATUS = {
     "state": "pending",  # "ready" | "downloading" | "pending" | "error"
     "file": "",
@@ -91,6 +101,7 @@ _STATUS = {
     "percent": 0.0,
     "error": "",
 }
+_VALIDATED_CACHE: dict[Path, tuple[tuple, list[str]]] = {}
 
 
 def _set_status(**updates):
@@ -106,13 +117,102 @@ def _set_status(**updates):
             _STATUS["percent"] = 0.0
 
 
+def _validate_model_file(
+    file_path: Path, name: str, *, min_sizes: dict[str, int] | None = None
+) -> str | None:
+    """Return None if file is structurally valid, otherwise a concise reason string."""
+    if not file_path.is_file():
+        return "缺失"
+    try:
+        size = file_path.stat().st_size
+    except OSError:
+        return "不可读取"
+    limits = MIN_MODEL_SIZES if min_sizes is None else min_sizes
+    min_sz = limits.get(name, 1)
+    if size < min_sz:
+        return f"文件过小（{size} B < {min_sz} B）"
+    if name.endswith(".json"):
+        try:
+            obj = json.loads(file_path.read_text(encoding="utf8"))
+        except Exception:
+            return "JSON 损坏"
+        if not isinstance(obj, dict) or not obj:
+            return "JSON 结构异常"
+        if name == "tokenizer.json" and "model" not in obj and "version" not in obj:
+            return "分词器结构异常"
+        return None
+    # ONNX binary sanity check: reject HTML/JSON/text error pages or all-zero files
+    try:
+        with file_path.open("rb") as fp:
+            head = fp.read(64)
+    except OSError:
+        return "不可读取"
+    if not head or all(b == 0 for b in head):
+        return "文件内容全零或损坏"
+    stripped = head.lstrip()
+    if stripped.startswith((b"<", b"{", b"[", b"Not Found", b"Entry not found")):
+        return "非有效 ONNX 二进制文件"
+    return None
+
+
+def _quarantine_file(file_path: Path) -> Path | None:
+    if not file_path.is_file():
+        return None
+    stamp = datetime.now(UTC).strftime("%Y%m%d_%H%M%S")
+    dest = file_path.with_name(f"{file_path.name}.corrupt.{stamp}")
+    i = 1
+    while dest.exists():
+        i += 1
+        dest = file_path.with_name(f"{file_path.name}.corrupt.{stamp}_{i}")
+    try:
+        file_path.replace(dest)
+        LOG.warning("已隔离损坏模型文件 %s -> %s", file_path, dest)
+        return dest
+    except OSError:
+        file_path.unlink(missing_ok=True)
+        return None
+
+
+def _invalid_files(
+    folder: Path, *, min_sizes: dict[str, int] | None = None
+) -> list[tuple[str, str]]:
+    """Return list of (filename, reason) for missing or corrupt model files."""
+    if min_sizes is None:
+        fp = []
+        for name in MODEL_FILES:
+            p = folder / name
+            if p.is_file():
+                st = p.stat()
+                fp.append((name, st.st_size, st.st_mtime_ns))
+            else:
+                fp.append((name, -1, -1))
+        sig = tuple(fp)
+        cached = _VALIDATED_CACHE.get(folder)
+        if cached is not None and cached[0] == sig:
+            return list(cached[1])
+        bad = []
+        for name in MODEL_FILES:
+            reason = _validate_model_file(folder / name, name)
+            if reason is not None:
+                bad.append((name, reason))
+        _VALIDATED_CACHE[folder] = (sig, bad)
+        return list(bad)
+    bad = []
+    for name in MODEL_FILES:
+        reason = _validate_model_file(folder / name, name, min_sizes=min_sizes)
+        if reason is not None:
+            bad.append((name, reason))
+    return bad
+
+
 def _missing_files(folder: Path) -> list[str]:
-    return [name for name in MODEL_FILES if not (folder / name).is_file()]
+    return [name for name, _ in _invalid_files(folder)]
 
 
 def model_status(path: Path | None = None) -> dict:
     folder = Path(path) if path is not None else ROOT / "models" / "finbert"
-    if not _missing_files(folder):
+    bad = _invalid_files(folder)
+    if not bad:
         disk_bytes = sum((folder / name).stat().st_size for name in MODEL_FILES)
         with STATE_LOCK:
             return {
@@ -124,8 +224,23 @@ def model_status(path: Path | None = None) -> dict:
                 "percent": 100.0,
                 "error": "",
             }
+    corrupt = [(name, reason) for name, reason in bad if reason != "缺失"]
     with STATE_LOCK:
-        return dict(_STATUS)
+        cur = dict(_STATUS)
+    if cur["state"] == "downloading":
+        return cur
+    if corrupt:
+        detail = "；".join(f"{n}({r})" for n, r in corrupt)
+        return {
+            "state": "error",
+            "file": corrupt[0][0],
+            "host": cur.get("host", ""),
+            "downloaded": 0,
+            "total": 0,
+            "percent": 0.0,
+            "error": f"检测到本地 FinBERT 模型文件损坏：{detail}，点击重试将自动隔离并重新下载",
+        }
+    return cur
 
 
 def _candidate_sources() -> list[tuple[str, str, bool]]:
@@ -147,17 +262,29 @@ def _candidate_sources() -> list[tuple[str, str, bool]]:
     return out
 
 
-def ensure_model(path: Path | None = None, *, transport=None) -> Path:
-    """Ensure FinBERT ONNX files exist locally; auto-download with ModelScope/HF fallback and live progress."""
+def ensure_model(
+    path: Path | None = None,
+    *,
+    transport=None,
+    min_sizes: dict[str, int] | None = None,
+) -> Path:
+    """Ensure FinBERT ONNX files exist and are structurally valid; quarantine corrupt files and re-download."""
     folder = Path(path) if path is not None else ROOT / "models" / "finbert"
     track_global = path is None
     with DOWNLOAD_LOCK:
-        missing = _missing_files(folder)
-        if not missing:
+        bad = _invalid_files(folder, min_sizes=min_sizes)
+        if not bad:
             if track_global:
                 _set_status(state="ready", file="", error="")
             return folder
         folder.mkdir(parents=True, exist_ok=True)
+        # Quarantine any existing corrupt files before re-downloading
+        missing = []
+        for name, reason in bad:
+            if reason != "缺失":
+                _quarantine_file(folder / name)
+            missing.append(name)
+        _VALIDATED_CACHE.pop(folder, None)
         sources = (
             [("huggingface.co", "https://huggingface.co/Xenova/finbert/resolve/main", True)]
             if transport is not None
@@ -178,7 +305,7 @@ def ensure_model(path: Path | None = None, *, transport=None) -> Path:
                     client_kwargs["trust_env"] = trust_env
                 with httpx.Client(**client_kwargs) as client:
                     for name in list(missing):
-                        if (folder / name).is_file():
+                        if _validate_model_file(folder / name, name, min_sizes=min_sizes) is None:
                             continue
                         url = f"{base_url}/{MODEL_FILES[name]}"
                         tmp = folder / f"{name}.tmp"
@@ -207,25 +334,33 @@ def ensure_model(path: Path | None = None, *, transport=None) -> Path:
                                         downloaded += len(chunk)
                                         if track_global:
                                             _set_status(downloaded=downloaded)
+                            if total > 0 and downloaded != total:
+                                raise Unavailable(
+                                    f"下载截断（{name} 仅收到 {downloaded}/{total} 字节）"
+                                )
+                            bad_reason = _validate_model_file(tmp, name, min_sizes=min_sizes)
+                            if bad_reason is not None:
+                                raise Unavailable(f"下载文件校验失败：{name} {bad_reason}")
                             tmp.replace(folder / name)
                         except Exception:
                             tmp.unlink(missing_ok=True)
                             raise
+                _VALIDATED_CACHE.pop(folder, None)
                 if track_global:
                     _set_status(state="ready", file="", error="")
                 return folder
             except Exception as exc:
                 last_err = str(exc) or type(exc).__name__
-        err_msg = f"首次自动下载 FinBERT 模型失败（{last_err}），请检查网络或配置 HF_ENDPOINT 镜像后重试"
+        err_msg = f"自动下载 FinBERT 模型失败（{last_err}），请检查网络或配置 HF_ENDPOINT 镜像后重试"
         if track_global:
             _set_status(state="error", error=err_msg)
         raise Unavailable(err_msg)
 
 
 def start_background_download() -> bool:
-    """Kick off a non-blocking background download if FinBERT files are missing."""
+    """Kick off a non-blocking background download if FinBERT files are missing or corrupt."""
     folder = ROOT / "models" / "finbert"
-    if not _missing_files(folder):
+    if not _invalid_files(folder):
         _set_status(state="ready", file="", error="")
         return False
     with STATE_LOCK:
@@ -251,12 +386,10 @@ def start_background_download() -> bool:
     return True
 
 
-@lru_cache(maxsize=1)
-def model():
+def _load_session(path: Path):
     import onnxruntime as ort
     from tokenizers import Tokenizer
 
-    path = ensure_model()
     tokenizer = Tokenizer.from_file(str(path / "tokenizer.json"))
     tokenizer.enable_padding()
     tokenizer.enable_truncation(max_length=128)
@@ -266,6 +399,32 @@ def model():
         str(path / "model.onnx"), cfg, providers=["CPUExecutionProvider"]
     )
     return tokenizer, classifier
+
+
+@lru_cache(maxsize=1)
+def model():
+    path = ensure_model()
+    try:
+        return _load_session(path)
+    except Exception as first_exc:
+        # Runtime load failure (e.g. corrupt ONNX payload): quarantine all 3 files and try one clean re-download
+        LOG.warning("FinBERT 加载失败，正在隔离损坏文件并尝试重新下载：%s", first_exc)
+        for name in MODEL_FILES:
+            _quarantine_file(path / name)
+        _VALIDATED_CACHE.pop(path, None)
+        try:
+            path = ensure_model()
+            return _load_session(path)
+        except Unavailable:
+            raise
+        except Exception as exc:
+            _set_status(
+                state="error",
+                error=f"FinBERT 模型文件损坏且自愈重下后仍无法加载（{type(exc).__name__}）",
+            )
+            raise Unavailable(
+                "本地 FinBERT 情绪模型文件损坏且自动修复失败，请检查网络后重试"
+            ) from None
 
 
 def classify(titles):

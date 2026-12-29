@@ -2354,6 +2354,7 @@ function renderAutomation(snap){
  }
  renderAutoWatchlist();
  $('#autoMeta').textContent='时区：'+snap.timezone+' · 当前持久化自选股：'+watchlist.join(', ');
+ if(snap.warning&&!$('#autoMsg').textContent)$('#autoMsg').textContent='⚠ '+snap.warning;
  const jBox=$('#autoJobs');
  jBox.replaceChildren();
  for(const j of snap.jobs){

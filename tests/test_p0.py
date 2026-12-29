@@ -17,9 +17,11 @@ def test_local_config(tmp_path):
 
 
 def test_rate_limit(tmp_path):
-    (tmp_path / ".env").write_text("SEC_RPS=0")
-    with pytest.raises(ValueError):
-        load(tmp_path)
+    (tmp_path / ".env").write_text("SEC_RPS=0\nFMP_DAILY_LIMIT=1.5")
+    cfg = load(tmp_path)
+    assert cfg.sec_rps == 5 and cfg.fmp_daily_limit == 250
+    assert any("SEC_RPS" in w for w in cfg.warnings)
+    assert any("FMP_DAILY_LIMIT" in w for w in cfg.warnings)
 
 
 def test_schema(tmp_path):

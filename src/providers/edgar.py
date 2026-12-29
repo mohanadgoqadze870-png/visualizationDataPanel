@@ -221,22 +221,67 @@ def archive(cik, file):
     return f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{acc}/"
 
 
+def _valid_company_tickers(r):
+    data = r.json()
+    return isinstance(data, dict) and bool(data) and all(
+        isinstance(v, dict) and "ticker" in v and "cik_str" in v
+        for v in list(data.values())[:3]
+    )
+
+
+def _valid_submissions(r):
+    data = r.json()
+    rec = data.get("filings", {}).get("recent") if isinstance(data, dict) else None
+    return isinstance(rec, dict) and isinstance(rec.get("form"), list)
+
+
+def _valid_index_json(r):
+    data = r.json()
+    items = data.get("directory", {}).get("item") if isinstance(data, dict) else None
+    return isinstance(items, list)
+
+
+def _valid_form4_xml(r):
+    root = root_xml(r.content)
+    return root is not None and root.tag.lower() == "ownershipdocument"
+
+
+def _valid_13f_xml(r):
+    root = root_xml(r.content)
+    return root is not None and (
+        root.tag.lower() == "informationtable" or root.find(".//infoTable") is not None
+    )
+
+
 class Edgar(Market):
-    def sec(self, url, ttl=3600):
-        return self.get("SEC EDGAR", url, ttl, note="美国 SEC 公开申报，按披露日更新")
+    def sec(self, url, ttl=3600, *, valid=None):
+        return self.get(
+            "SEC EDGAR",
+            url,
+            ttl,
+            note="美国 SEC 公开申报，按披露日更新",
+            valid=valid,
+        )
 
     def issuer(self):
         known = {"NVDA": "0001045810", "AAPL": "0000320193"}
         if self.symbol in known:
             return known[self.symbol]
-        p = self.sec("https://www.sec.gov/files/company_tickers.json", 86400)
+        p = self.sec(
+            "https://www.sec.gov/files/company_tickers.json",
+            86400,
+            valid=_valid_company_tickers,
+        )
         for item in json.loads(p[0]).values():
             if item["ticker"] == self.symbol:
                 return str(item["cik_str"]).zfill(10)
         raise Unavailable("未找到股票对应的 SEC CIK")
 
     def recent(self, cik, forms):
-        p = self.sec(f"https://data.sec.gov/submissions/CIK{cik}.json")
+        p = self.sec(
+            f"https://data.sec.gov/submissions/CIK{cik}.json",
+            valid=_valid_submissions,
+        )
         rec = json.loads(p[0])["filings"]["recent"]
         files = [
             {
@@ -302,7 +347,7 @@ class Edgar(Market):
             # Individual filed Form 4 XMLs are immutable; keep cache active even during force-refresh
             # while the submissions index above was already refreshed.
             with self.cache.force_refresh(False):
-                p = self.sec(base_url + doc, 86400 * 7)
+                p = self.sec(base_url + doc, 86400 * 7, valid=_valid_form4_xml)
             last_packet = p
             parsed = form4_rows(p[0], filing_url=base_url + f["primaryDocument"])
             if parsed:
@@ -364,7 +409,7 @@ class Edgar(Market):
 
     def _parse_13f_filing(self, cik, f):
         base = archive(cik, f)
-        listing = self.sec(base + "index.json", 86400)
+        listing = self.sec(base + "index.json", 86400, valid=_valid_index_json)
         for item in json.loads(listing[0])["directory"]["item"]:
             doc = item["name"]
             if (
@@ -372,7 +417,7 @@ class Edgar(Market):
                 or doc == f["primaryDocument"].split("/")[-1]
             ):
                 continue
-            p = self.sec(base + doc, 86400 * 7)
+            p = self.sec(base + doc, 86400 * 7, valid=_valid_13f_xml)
             rows = holdings_rows(p[0])
             if rows:
                 save_sec(self.cfg.db, p[1], cik, f, rows)
