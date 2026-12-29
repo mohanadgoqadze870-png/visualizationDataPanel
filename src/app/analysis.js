@@ -1645,6 +1645,7 @@ const LOCAL_CATALOG=[
  ['GOOGL','谷歌 A','Alphabet Inc.',['谷歌','google','alphabet']],
  ['META','Meta / 脸书','Meta Platforms Inc.',['脸书','facebook']],
  ['TSLA','特斯拉','Tesla Inc.',['马斯克']],
+ ['SPCX','SpaceX / 太空探索','Space Exploration Technologies Corp.',['spacex','星链','starlink','马斯克','航天']],
  ['AVGO','博通','Broadcom Inc.',['博通公司']],
  ['TSM','台积电','Taiwan Semiconductor',['tsmc','台积']],
  ['AMD','超威半导体','Advanced Micro Devices',['超威']],

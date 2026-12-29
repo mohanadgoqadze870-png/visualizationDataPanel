@@ -68,13 +68,14 @@ def test_portfolio_skips_short_and_missing_tickers(tmp_path, monkeypatch):
 def test_fuzzy_symbol_search_cn_en_typo(tmp_path):
     from src.providers.symbols import search_symbols
 
-    assert search_symbols("英伟达", root=tmp_path)[0]["symbol"] == "NVDA"
-    assert search_symbols("台积电", root=tmp_path)[0]["symbol"] == "TSM"
-    assert search_symbols("broadcom", root=tmp_path)[0]["symbol"] == "AVGO"
+    assert search_symbols("英伟达", root=tmp_path, allow_remote=False)[0]["symbol"] == "NVDA"
+    assert search_symbols("台积电", root=tmp_path, allow_remote=False)[0]["symbol"] == "TSM"
+    assert search_symbols("spacex", root=tmp_path, allow_remote=False)[0]["symbol"] == "SPCX"
+    assert search_symbols("broadcom", root=tmp_path, allow_remote=False)[0]["symbol"] == "AVGO"
     # Typo tolerance ("nvad" -> NVDA, "aple" -> AAPL)
-    typo_nv = search_symbols("nvad", root=tmp_path)
+    typo_nv = search_symbols("nvad", root=tmp_path, allow_remote=False)
     assert any(r["symbol"] == "NVDA" and "猜你想搜" in r["reason"] for r in typo_nv)
-    typo_aa = search_symbols("aple", root=tmp_path)
+    typo_aa = search_symbols("aple", root=tmp_path, allow_remote=False)
     assert any(r["symbol"] == "AAPL" for r in typo_aa)
 
 

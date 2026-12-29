@@ -1,8 +1,15 @@
 import difflib
 import json
+import re
 import sqlite3
+import time
+
+import httpx
 
 from src.config import ROOT
+
+_REMOTE_CACHE: dict[str, tuple[float, list[dict]]] = {}
+_VALID_SYM = re.compile(r"^[A-Z][A-Z0-9.-]{0,9}$")
 
 # Curated US equity & ETF directory with Chinese names, English names, and common aliases
 CATALOG = [
@@ -14,6 +21,7 @@ CATALOG = [
     ("GOOG", "谷歌 C", "Alphabet Inc. Class C", ["谷歌", "google"]),
     ("META", "Meta / 脸书", "Meta Platforms Inc.", ["脸书", "facebook", "扎克伯格"]),
     ("TSLA", "特斯拉", "Tesla Inc.", ["马斯克", "电车"]),
+    ("SPCX", "SpaceX / 太空探索", "Space Exploration Technologies Corp.", ["spacex", "星链", "starlink", "马斯克", "航天"]),
     ("AVGO", "博通", "Broadcom Inc.", ["博通公司"]),
     ("TSM", "台积电", "Taiwan Semiconductor Manufacturing", ["tsmc", "台积"]),
     ("AMD", "超威半导体", "Advanced Micro Devices Inc.", ["超威", "苏姿丰"]),
@@ -164,7 +172,43 @@ def _edit_distance(a: str, b: str) -> int:
     return prev[-1]
 
 
-def search_symbols(query: str, *, limit: int = 8, root=None) -> list[dict]:
+def _remote_stockanalysis_search(q: str, limit: int = 6) -> list[dict]:
+    """Query Stock Analysis public search API for uncommon/newly IPO'd US tickers."""
+    key = q.lower()
+    now = time.monotonic()
+    cached = _REMOTE_CACHE.get(key)
+    if cached and now - cached[0] < 3600:
+        return cached[1][:limit]
+    try:
+        with httpx.Client(
+            timeout=2.5,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
+            },
+        ) as client:
+            r = client.get("https://stockanalysis.com/api/search", params={"q": q})
+        if r.status_code != 200:
+            return []
+        items = r.json().get("data") or []
+        out = []
+        for it in items:
+            if it.get("t") not in ("s", "e"):
+                continue
+            sym = str(it.get("s") or "").upper().strip()
+            if not _VALID_SYM.fullmatch(sym):
+                continue
+            name = str(it.get("n") or "").strip()
+            tag = "美股实时检索" if it.get("t") == "s" else "ETF 实时检索"
+            out.append({"symbol": sym, "zh": "", "en": name, "reason": tag})
+            if len(out) >= limit:
+                break
+        _REMOTE_CACHE[key] = (now, out)
+        return out
+    except Exception:
+        return []
+
+
+def search_symbols(query: str, *, limit: int = 8, root=None, allow_remote: bool = True) -> list[dict]:
     q = (query or "").strip()
     if not q:
         return [
@@ -242,4 +286,19 @@ def search_symbols(query: str, *, limit: int = 8, root=None) -> list[dict]:
         results.append({"symbol": sym, "zh": zh, "en": en, "reason": reason})
         if len(results) >= limit:
             break
+
+    # Fall back to live US equity directory for newly listed or rare stocks
+    if (
+        allow_remote
+        and len(q) >= 2
+        and q.isascii()
+        and (len(results) < limit or not any(s[0] >= 90 for s in scored))
+    ):
+        for item in _remote_stockanalysis_search(q, limit=limit):
+            if item["symbol"] in seen:
+                continue
+            seen.add(item["symbol"])
+            results.append(item)
+            if len(results) >= limit:
+                break
     return results
