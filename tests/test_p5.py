@@ -466,3 +466,96 @@ def test_report_excludes_old_insider_buy_from_signals(tmp_path, monkeypatch):
     assert "内部人主动买入" not in res.markdown
     assert "0买 / 1卖" in res.markdown
     assert "2026-02-18" not in res.markdown
+    assert "美股最新已收盘交易日" in res.markdown
+
+
+def test_stale_yahoo_cache_falls_back_to_fresh_stock_analysis(tmp_path):
+    cfg = load(tmp_path)
+    ts_old = int(pd.Timestamp("2026-12-24", tz="UTC").timestamp())
+    yahoo_day1 = {
+        "chart": {
+            "result": [
+                {
+                    "timestamp": [ts_old],
+                    "indicators": {
+                        "quote": [{"open": [135.0], "high": [138.0], "low": [134.0], "close": [137.0], "volume": [1000]}],
+                        "adjclose": [{"adjclose": [137.0]}],
+                    },
+                }
+            ]
+        }
+    }
+    sa_day2_html = """<html><table>
+    <tr><th>Date</th><th>Open</th><th>High</th><th>Low</th><th>Close</th><th>Adj. Close</th><th>Change</th><th>Volume</th></tr>
+    <tr><td>Dec 28, 2026</td><td>140.0</td><td>142.0</td><td>139.0</td><td>141.85</td><td>141.85</td><td>+3.5%</td><td>1,200</td></tr>
+    <tr><td>Dec 24, 2026</td><td>135.0</td><td>138.0</td><td>134.0</td><td>137.00</td><td>137.00</td><td>+1.0%</td><td>1,000</td></tr>
+    </table></html>"""
+
+    day2 = {"active": False}
+
+    def handler(req):
+        if "query1.finance.yahoo.com" in str(req.url):
+            if not day2["active"]:
+                return httpx.Response(200, json=yahoo_day1)
+            return httpx.Response(429)
+        return httpx.Response(200, text=sa_day2_html)
+
+    cache = Cache(tmp_path / "cache.sqlite3", httpx.MockTransport(handler))
+    df1, meta1 = Market(cfg, cache, "NVDA").prices()
+    assert meta1.source == "Yahoo Finance" and df1["日期"].max() == "2026-12-24"
+
+    # Expire Day-1 Yahoo cache and simulate Day-2 Yahoo 429
+    with sqlite3.connect(cache.path) as db:
+        db.execute("UPDATE responses SET at=1")
+    cache.next.clear()
+    day2["active"] = True
+
+    df2, meta2 = Market(cfg, cache, "NVDA").prices()
+    assert meta2.source == "Stock Analysis" and not meta2.stale
+    assert df2["日期"].max() == "2026-12-28"
+
+
+def test_force_refresh_bypasses_ttl_and_error_cooldown(tmp_path):
+    cfg = load(tmp_path)
+    calls = {"n": 0}
+
+    def handler(req):
+        calls["n"] += 1
+        return httpx.Response(200, text=f"v{calls['n']}")
+
+    cache = Cache(tmp_path / "cache.sqlite3", httpx.MockTransport(handler))
+    b1, _, s1, _ = cache.get(cfg, "Test", "https://example.org/item", 3600)
+    assert b1 == b"v1" and s1 == "新抓取"
+    b2, _, s2, _ = cache.get(cfg, "Test", "https://example.org/item", 3600)
+    assert b2 == b"v1" and s2 == "缓存"
+    with cache.force_refresh(True):
+        b3, _, s3, _ = cache.get(cfg, "Test", "https://example.org/item", 3600)
+    assert b3 == b"v2" and s3 == "新抓取"
+
+
+def test_scheduler_catch_up_after_overnight_sleep(tmp_path, monkeypatch):
+    from src import scheduler
+
+    cfg = load(tmp_path)
+    ran_calls = []
+
+    def stub(name):
+        def _fn(c=None, cache=None, **kw):
+            ran_calls.append(name)
+            return scheduler._record_run(cfg.root, name, "ok", f"{name} ok")
+        return _fn
+
+    monkeypatch.setattr(scheduler, "job_market_update", stub("market_update"))
+    monkeypatch.setattr(scheduler, "job_form4_update", stub("form4_update"))
+    monkeypatch.setattr(scheduler, "job_daily_report", stub("daily_report"))
+
+    # Simulate Day-2 Beijing 10:30 AM = 2026-12-29 02:30 UTC (after Monday 2026-12-28 17:15 ET)
+    now_day2 = datetime(2026, 12, 29, 2, 30, tzinfo=UTC)
+    slot = scheduler.last_post_close_slot(now_day2)
+    assert slot == datetime(2026, 12, 28, 22, 15, tzinfo=UTC)
+
+    ran1 = scheduler.catch_up_missed_jobs(cfg, Cache(tmp_path / "c.sqlite3"), now=now_day2)
+    assert ran1 == ["market_update", "form4_update", "daily_report"]
+    # Second check right after should NOT re-run
+    ran2 = scheduler.catch_up_missed_jobs(cfg, Cache(tmp_path / "c.sqlite3"), now=now_day2)
+    assert ran2 == []

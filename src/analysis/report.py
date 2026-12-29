@@ -351,13 +351,15 @@ def generate_watchlist_report(
             warnings.append(f"组合风险未计算：{exc}")
 
     now_str = datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
+    close_dates = [it["last_date"] for it in items if it.get("last_date")]
+    latest_close = max(close_dates) if close_dates else "—"
     signals = _build_signals(items, macro_series, port_summary)
 
     # Build main structured body sections
     header_lines = [
         f"# 美股自选股投研晨报 · {day}",
         "",
-        f"> **覆盖标的**：{' · '.join(tickers)}　｜　**生成时间**：{now_str}",
+        f"> **覆盖标的**：{' · '.join(tickers)}　｜　**生成时间**：{now_str}　｜　**美股最新已收盘交易日**：`{latest_close}`（美东时间；次日北京时间 05:00 后产出上一交易日收盘数据）",
         "> **合规声明**：本报告由本地研究终端自动汇总，仅供个人研究参考，不构成任何投资建议；历史与回测表现不代表未来收益；13F 机构持仓存在约 45 天披露滞后；缺失字段标为 `—`，绝不编造估算值。",
         "",
         "## 一、今日核心速览与异动雷达",
@@ -410,7 +412,7 @@ def generate_watchlist_report(
 
         body_lines.extend(
             [
-                f"### {sym} · 截至 {it.get('last_date', '—')}",
+                f"### {sym} · 最新已收盘交易日 {it.get('last_date', '—')}",
                 "",
                 "| 维度 | 核心指标与现实解读 |",
                 "|---|---|",

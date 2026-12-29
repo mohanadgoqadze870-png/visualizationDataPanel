@@ -187,7 +187,8 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/analysis":
                 from src.analysis.service import analyze
 
-                result = analyze(self.server.cache, load(), data)
+                with self.server.cache.force_refresh(data.get("force") is True):
+                    result = analyze(self.server.cache, load(), data)
                 json.dumps(result, allow_nan=False)
                 return self.reply(result)
             if self.path == "/analysis/ai":
@@ -246,9 +247,10 @@ class Handler(BaseHTTPRequestHandler):
                     entry = fn(**kwargs)
                 return self.reply({"entry": entry, "snapshot": automation_snapshot()})
             if self.path == "/data":
-                output = query(
-                    self.server.cache, load(), data.get("symbol"), data.get("field")
-                )
+                with self.server.cache.force_refresh(data.get("force") is True):
+                    output = query(
+                        self.server.cache, load(), data.get("symbol"), data.get("field")
+                    )
                 return self.reply(output)
             self.reply({}, 404)
         except Unavailable as e:
@@ -273,12 +275,27 @@ if __name__ == "__main__":
         try:
             from src.scheduler import build_scheduler
 
-            bg_scheduler = build_scheduler(load(), background=True)
+            bg_scheduler = build_scheduler(None, background=True)
             bg_scheduler.start()
         except Exception:
             bg_scheduler = None
     with ThreadingHTTPServer((HOST, PORT), Handler) as server:
         server.cache = Cache(ROOT / "data/cache.sqlite3")
+        if (
+            bg_scheduler is not None
+            and os.environ.get("P4_DISABLE_CATCHUP") != "1"
+        ):
+            def _startup_catchup():
+                try:
+                    from src.scheduler import catch_up_missed_jobs
+
+                    ran = catch_up_missed_jobs(cache=server.cache)
+                    if ran:
+                        print("▶ 已自动补跑昨夜美股盘后任务：", ", ".join(ran), flush=True)
+                except Exception:
+                    pass
+
+            threading.Thread(target=_startup_catchup, daemon=True).start()
         print(
             "美股投研终端",
             ORIGIN,

@@ -99,54 +99,81 @@ class Market:
             )
         return result(packet, rows[::-1])
 
-    def prices(self):
-        try:
-            df, meta = self.yahoo()
-        except (Unavailable, KeyError, TypeError, IndexError, ValueError) as e:
-            packet = self.stock("history")
-            rows = []
-            table = cells(html(packet).select_one("table"))
-            if table[0][:6] != ["Date", "Open", "High", "Low", "Close", "Adj. Close"]:
-                raise Unavailable("历史行情表结构变化")
-            for row in table[1:]:
-                if len(row) != 8:
-                    continue
-                try:
-                    date = datetime.strptime(row[0], "%b %d, %Y").date().isoformat()
-                    nums = [
-                        float(v.replace(",", "")) if v not in ("-", "N/A") else None
-                        for v in row[1:6]
-                    ]
-                    rows.append(
-                        dict(
-                            zip(
-                                [
-                                    "日期",
-                                    "收盘",
-                                    "复权收盘",
-                                    "成交量",
-                                    "开盘",
-                                    "最高",
-                                    "最低",
-                                ],
-                                [
-                                    date,
-                                    nums[3],
-                                    nums[4],
-                                    int(row[7].replace(",", "")),
-                                    *nums[:3],
-                                ],
-                            )
+    def _stock_prices(self, reason=""):
+        packet = self.stock("history")
+        rows = []
+        table = cells(html(packet).select_one("table"))
+        if table[0][:6] != ["Date", "Open", "High", "Low", "Close", "Adj. Close"]:
+            raise Unavailable("历史行情表结构变化")
+        for row in table[1:]:
+            if len(row) != 8:
+                continue
+            try:
+                date = datetime.strptime(row[0], "%b %d, %Y").date().isoformat()
+                nums = [
+                    float(v.replace(",", "")) if v not in ("-", "N/A") else None
+                    for v in row[1:6]
+                ]
+                rows.append(
+                    dict(
+                        zip(
+                            [
+                                "日期",
+                                "收盘",
+                                "复权收盘",
+                                "成交量",
+                                "开盘",
+                                "最高",
+                                "最低",
+                            ],
+                            [
+                                date,
+                                nums[3],
+                                nums[4],
+                                int(row[7].replace(",", "")),
+                                *nums[:3],
+                            ],
                         )
                     )
-                except ValueError:
-                    continue
-            df, meta = result(
-                packet,
-                rows,
-                "Yahoo 暂不可用，使用备用日线"
-                + (" · " + str(e) if isinstance(e, Unavailable) else ""),
-            )
+                )
+            except ValueError:
+                continue
+        return result(
+            packet,
+            rows,
+            "Yahoo 暂不可用，使用备用日线" + (" · " + reason if reason else ""),
+        )
+
+    def prices(self):
+        yahoo_res = None
+        yahoo_err = ""
+        try:
+            yahoo_res = self.yahoo()
+        except (Unavailable, KeyError, TypeError, IndexError, ValueError) as e:
+            yahoo_err = str(e) if isinstance(e, Unavailable) else ""
+
+        if yahoo_res is not None and not yahoo_res[1].stale:
+            df, meta = yahoo_res
+        else:
+            # Yahoo either failed outright or only returned an expired cached copy:
+            # prefer fresh Stock Analysis prices over stale Yahoo cache.
+            if yahoo_res is not None:
+                yahoo_err = yahoo_res[0].attrs.get("warning", "") or "Yahoo 返回过期缓存"
+            try:
+                sa_df, sa_meta = self._stock_prices(yahoo_err)
+                if (
+                    yahoo_res is None
+                    or not sa_meta.stale
+                    or str(sa_df["日期"].max()) > str(yahoo_res[0]["日期"].max())
+                ):
+                    df, meta = sa_df, sa_meta
+                else:
+                    df, meta = yahoo_res
+            except (Unavailable, KeyError, TypeError, IndexError, ValueError):
+                if yahoo_res is not None:
+                    df, meta = yahoo_res
+                else:
+                    raise
         folder = self.cfg.root / "data/parquet"
         folder.mkdir(parents=True, exist_ok=True)
         target = folder / f"{self.symbol}.parquet"

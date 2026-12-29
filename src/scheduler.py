@@ -3,7 +3,7 @@ import json
 import logging
 import os
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -107,17 +107,19 @@ def job_market_update(cfg=None, cache=None):
     cache = cache or _make_cache(cfg)
     symbols = load_watchlist(cfg.root)
     ok, warns = [], []
-    for sym in symbols:
-        m = Market(cfg, cache, sym)
-        try:
-            df, meta = m.prices()
-            ok.append(f"{sym}({len(df)}日/{meta.source})")
-        except Exception as exc:
-            warns.append(f"{sym} 行情失败：{exc}")
-        try:
-            m.forecasts()
-        except Exception:
-            pass
+    with cache.force_refresh(True):
+        for sym in symbols:
+            m = Market(cfg, cache, sym)
+            try:
+                df, meta = m.prices()
+                last_dt = str(df["日期"].max()) if not df.empty else "—"
+                ok.append(f"{sym}({len(df)}日/截至{last_dt}/{meta.source})")
+            except Exception as exc:
+                warns.append(f"{sym} 行情失败：{exc}")
+            try:
+                m.forecasts()
+            except Exception:
+                pass
     st = "ok" if not warns else ("partial" if ok else "error")
     summary = f"已更新 {len(ok)}/{len(symbols)} 只自选股日线 Parquet" + (
         f"：{', '.join(ok)}" if ok else ""
@@ -228,13 +230,56 @@ JOB_FUNCS = {
 }
 
 
+def last_post_close_slot(now=None) -> datetime:
+    """Return the most recent weekday 17:15 US/Eastern timestamp <= now."""
+    cur = (now or datetime.now(UTC)).astimezone(US_EASTERN)
+    candidate = cur.replace(hour=17, minute=15, second=0, microsecond=0)
+    if cur < candidate:
+        candidate -= timedelta(days=1)
+    while candidate.weekday() >= 5:  # Sat=5, Sun=6
+        candidate -= timedelta(days=1)
+    return candidate.astimezone(UTC)
+
+
+def catch_up_missed_jobs(cfg=None, cache=None, *, include_ai=True, now=None) -> list[str]:
+    """Run missed post-close update/report jobs once after overnight sleep or restart."""
+    resolved_cfg = cfg or load()
+    cache = cache or _make_cache(resolved_cfg)
+    slot = last_post_close_slot(now)
+    state = load_status(resolved_cfg.root).get("jobs", {})
+    ran = []
+
+    def needs_run(job_id: str) -> bool:
+        raw = state.get(job_id, {}).get("last_run")
+        if not raw:
+            return True
+        try:
+            last_dt = datetime.fromisoformat(raw)
+            if last_dt.tzinfo is None:
+                last_dt = last_dt.replace(tzinfo=UTC)
+            return last_dt < slot
+        except ValueError:
+            return True
+
+    if needs_run("market_update"):
+        job_market_update(resolved_cfg, cache)
+        ran.append("market_update")
+    if needs_run("form4_update"):
+        job_form4_update(resolved_cfg, cache)
+        ran.append("form4_update")
+    if needs_run("daily_report"):
+        job_daily_report(resolved_cfg, cache, include_ai=include_ai)
+        ran.append("daily_report")
+    return ran
+
+
 def build_scheduler(cfg=None, *, background=False, include_ai=True):
-    cfg = cfg or load()
     cls = BackgroundScheduler if background else BlockingScheduler
     sched = cls(timezone=US_EASTERN)
     for spec in JOB_SPECS:
         jid = spec["id"]
         fn = JOB_FUNCS[jid]
+        # Keep cfg=None when omitted so every scheduled run reloads the latest .env
         kwargs = {"cfg": cfg}
         if jid == "daily_report":
             kwargs["include_ai"] = include_ai
@@ -247,7 +292,7 @@ def build_scheduler(cfg=None, *, background=False, include_ai=True):
             replace_existing=True,
             max_instances=1,
             coalesce=True,
-            misfire_grace_time=3600,
+            misfire_grace_time=43200,
         )
     return sched
 

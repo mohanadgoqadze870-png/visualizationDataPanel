@@ -696,15 +696,16 @@ function collectAnalysisSource(sources,warnings,res){
 
 const pageHandlers={
  // PAGE 1: 01 个股研究 (财报/行情/预期/估值/同业/SEC申报 一站式)
- async research(token){
+ async research(token,force=false){
+  const f=force?{force:true}:{};
   const reqs=[
-   postJson('/data',{symbol,field:'prices'},token).catch(()=>({error:'日线行情拉取失败'})),
-   postJson('/data',{symbol,field:'financials'},token).catch(()=>({error:'财报摘要拉取失败'})),
-   postJson('/data',{symbol,field:'forecasts'},token).catch(()=>({error:'盈利预期拉取失败'})),
-   postJson('/analysis',{module:'valuation',symbol,growth:options.growth,discount:options.discount,terminal:options.terminal},token).catch(()=>({error:'估值模块暂不可用'})),
-   postJson('/analysis',{module:'peers',symbol},token).catch(()=>({error:'同业对比暂不可用'})),
+   postJson('/data',{symbol,field:'prices',...f},token).catch(()=>({error:'日线行情拉取失败'})),
+   postJson('/data',{symbol,field:'financials',...f},token).catch(()=>({error:'财报摘要拉取失败'})),
+   postJson('/data',{symbol,field:'forecasts',...f},token).catch(()=>({error:'盈利预期拉取失败'})),
+   postJson('/analysis',{module:'valuation',symbol,growth:options.growth,discount:options.discount,terminal:options.terminal,...f},token).catch(()=>({error:'估值模块暂不可用'})),
+   postJson('/analysis',{module:'peers',symbol,...f},token).catch(()=>({error:'同业对比暂不可用'})),
    enabledKeys.SEC_USER_AGENT
-    ?postJson('/data',{symbol,field:'filings'},token).catch(()=>({error:'SEC 申报拉取失败'}))
+    ?postJson('/data',{symbol,field:'filings',...f},token).catch(()=>({error:'SEC 申报拉取失败'}))
     :Promise.resolve({needsSec:true})
   ];
   const [prices,financials,forecasts,valRes,peersRes,filings]=await Promise.all(reqs);
@@ -724,21 +725,22 @@ const pageHandlers={
  },
 
  // PAGE 2: 02 机构与高管 (13F 机构持仓 + 伯克希尔 13F 季度变动 + 近 90 天 Form 4 高管交易)
- async institutional(token){
+ async institutional(token,force=false){
+  const f=force?{force:true}:{};
   const fetchInsiders=async()=>{
    if(enabledKeys.SEC_USER_AGENT){
     try{
-     const secRes=await postJson('/data',{symbol,field:'form4'},token);
+     const secRes=await postJson('/data',{symbol,field:'form4',...f},token);
      if(secRes&&!secRes.error)return secRes;
     }catch{}
    }
-   return postJson('/data',{symbol,field:'insiders'},token).catch(()=>({error:'Form 4 高管交易拉取失败'}));
+   return postJson('/data',{symbol,field:'insiders',...f},token).catch(()=>({error:'Form 4 高管交易拉取失败'}));
   };
   const [holders,insiders,berkshireDiff]=await Promise.all([
-   postJson('/data',{symbol,field:'holders'},token).catch(()=>({error:'13F 机构持仓拉取失败'})),
+   postJson('/data',{symbol,field:'holders',...f},token).catch(()=>({error:'13F 机构持仓拉取失败'})),
    fetchInsiders(),
    enabledKeys.SEC_USER_AGENT
-    ?postJson('/data',{symbol,field:'berkshire_diff'},token).catch(()=>({error:'伯克希尔 13F 季度变动拉取失败'}))
+    ?postJson('/data',{symbol,field:'berkshire_diff',...f},token).catch(()=>({error:'伯克希尔 13F 季度变动拉取失败'}))
     :Promise.resolve({needsSec:true})
   ]);
   const sources=[],warnings=[];
@@ -754,10 +756,11 @@ const pageHandlers={
  },
 
  // PAGE 3: 03 情绪与宏观 (FinBERT 舆情 + FRED 宏观)
- async 'sentiment-macro'(token){
+ async 'sentiment-macro'(token,force=false){
+  const f=force?{force:true}:{};
   const [sentRes,macroRes]=await Promise.all([
-   postJson('/analysis',{module:'sentiment',symbol},token,90000).catch(()=>({error:'新闻情绪加载超时（首次运行正在后台下载 FinBERT 权重，可稍后点刷新）'})),
-   postJson('/analysis',{module:'macro',symbol},token,35000).catch(()=>({error:'宏观数据加载超时，请点击刷新重试'}))
+   postJson('/analysis',{module:'sentiment',symbol,...f},token,90000).catch(()=>({error:'新闻情绪加载超时（首次运行正在后台下载 FinBERT 权重，可稍后点刷新）'})),
+   postJson('/analysis',{module:'macro',symbol,...f},token,35000).catch(()=>({error:'宏观数据加载超时，请点击刷新重试'}))
   ]);
   const sources=[],warnings=[];
   collectAnalysisSource(sources,warnings,sentRes);
@@ -771,13 +774,13 @@ const pageHandlers={
  },
 
  // PAGE 4: 04 策略回测
- async backtest(token){
-  return postJson('/analysis',{module:'backtest',symbol,window:options.window,fee_bps:options.fee_bps},token);
+ async backtest(token,force=false){
+  return postJson('/analysis',{module:'backtest',symbol,window:options.window,fee_bps:options.fee_bps,...(force?{force:true}:{})},token);
  },
 
  // PAGE 5: 05 组合风险
- async portfolio(token){
-  return postJson('/analysis',{module:'portfolio',symbol,symbols:options.symbols,method:options.method},token);
+ async portfolio(token,force=false){
+  return postJson('/analysis',{module:'portfolio',symbol,symbols:options.symbols,method:options.method,...(force?{force:true}:{})},token);
  }
 };
 
@@ -1558,7 +1561,7 @@ async function run(force=false){
   enabledKeys=status.enabled||{};
   if(status.ai)aiConfig=status.ai;
   syncKeyDialog(enabledKeys,aiConfig);
-  const r=await pageHandlers[tab](status.token);
+  const r=await pageHandlers[tab](status.token,force);
   if(id!==seq)return;
   if(r.error){$('#message2').className='';$('#message2').textContent=r.error;return}
   cache.set(key,r);

@@ -2,6 +2,7 @@ import sqlite3
 import threading
 import time
 from collections import defaultdict
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from urllib.parse import urlencode, urlsplit
 
@@ -28,11 +29,21 @@ class Cache:
         self.locks = defaultdict(threading.Lock)
         self.next = defaultdict(float)
         self.errors = {}
+        self._tls = threading.local()
         with sqlite3.connect(path) as db:
             db.executescript("""
             CREATE TABLE IF NOT EXISTS responses(url TEXT PRIMARY KEY, at REAL NOT NULL, body BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS usage(day TEXT PRIMARY KEY, n INTEGER NOT NULL);
             """)
+
+    @contextmanager
+    def force_refresh(self, enabled=True):
+        prev = getattr(self._tls, "force", False)
+        self._tls.force = bool(enabled)
+        try:
+            yield
+        finally:
+            self._tls.force = prev
 
     def get(
         self,
@@ -45,7 +56,9 @@ class Cache:
         key=None,
         note="仅供个人研究",
         valid=None,
+        force=False,
     ):
+        bypass = bool(force or getattr(self._tls, "force", False))
         host = urlsplit(url).hostname
         sec = host in ("www.sec.gov", "data.sec.gov")
         group = "sec" if sec else host
@@ -82,12 +95,15 @@ class Cache:
                 )
                 return body, meta, state, error
 
-            if old and time.time() - old[0] < ttl:
+            if old and not bypass and time.time() - old[0] < ttl:
                 return pack(*old, "缓存")
             try:
-                until, reason = self.errors.get(public, (0, ""))
-                if time.monotonic() < until:
-                    raise Unavailable(reason)
+                if bypass:
+                    self.errors.pop(public, None)
+                else:
+                    until, reason = self.errors.get(public, (0, ""))
+                    if time.monotonic() < until:
+                        raise Unavailable(reason)
                 host_until, host_reason = self.errors.get("host:" + host, (0, ""))
                 if time.monotonic() < host_until:
                     raise Unavailable(host_reason)
