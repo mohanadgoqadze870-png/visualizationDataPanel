@@ -4,6 +4,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from src.config import ROOT
+from src.storage.db import atomic_write_text
 
 DEFAULT_WATCHLIST = ["NVDA", "AAPL", "MSFT"]
 TICKER_RE = re.compile(r"^[A-Z][A-Z0-9.-]{0,9}$")
@@ -51,14 +52,11 @@ def load_watchlist(root=None):
 def save_watchlist(symbols, root=None):
     cleaned = normalize_symbols(symbols)
     path = watchlist_path(root)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
     payload = {
         "symbols": cleaned,
         "updated_at": datetime.now(UTC).isoformat(),
     }
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf8")
-    tmp.replace(path)
+    atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2))
     return cleaned
 
 

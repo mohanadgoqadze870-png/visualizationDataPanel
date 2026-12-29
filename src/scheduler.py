@@ -4,7 +4,7 @@ import logging
 import os
 import sys
 import time
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -17,7 +17,7 @@ from src.config import ROOT, load
 from src.providers.edgar import Edgar
 from src.providers.market import Market
 from src.storage.cache import Cache
-from src.storage.db import database
+from src.storage.db import atomic_write_text, database
 from src.storage.watchlist import load_watchlist
 
 US_EASTERN = ZoneInfo("America/New_York")
@@ -92,10 +92,7 @@ def _record_run(root, job_id, status, summary, warnings=(), extra=None):
     data.setdefault("jobs", {})[job_id] = entry
     data["updated_at"] = now
     path = status_path(root)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf8")
-    tmp.replace(path)
+    atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2))
     return entry
 
 
@@ -231,19 +228,98 @@ JOB_FUNCS = {
 }
 
 
+def _observed(d: date) -> date:
+    if d.weekday() == 5:  # Saturday -> Friday
+        return d - timedelta(days=1)
+    if d.weekday() == 6:  # Sunday -> Monday
+        return d + timedelta(days=1)
+    return d
+
+
+def _nth_weekday(year: int, month: int, weekday: int, n: int) -> date:
+    first = date(year, month, 1)
+    offset = (weekday - first.weekday()) % 7
+    return first + timedelta(days=offset + (n - 1) * 7)
+
+
+def _last_weekday(year: int, month: int, weekday: int) -> date:
+    last = date(year, month + 1, 1) - timedelta(days=1) if month < 12 else date(year, 12, 31)
+    offset = (last.weekday() - weekday) % 7
+    return last - timedelta(days=offset)
+
+
+def _good_friday(year: int) -> date:
+    # Anonymous Gregorian algorithm for Easter Sunday minus 2 days
+    a = year % 19
+    b, c = divmod(year, 100)
+    d, e = divmod(b, 4)
+    f = (b + 8) // 25
+    g = (b - f + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = divmod(c, 4)
+    el = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * el) // 451
+    month = (h + el - 7 * m + 114) // 31
+    day = ((h + el - 7 * m + 114) % 31) + 1
+    return date(year, month, day) - timedelta(days=2)
+
+
+def us_market_holidays(year: int) -> set[date]:
+    """Official NYSE/Nasdaq full-day market holidays for a given calendar year."""
+    hols = {
+        _observed(date(year, 1, 1)),            # New Year's Day
+        _nth_weekday(year, 1, 0, 3),            # MLK Jr. Day (3rd Mon Jan)
+        _nth_weekday(year, 2, 0, 3),            # Presidents' Day (3rd Mon Feb)
+        _good_friday(year),                     # Good Friday
+        _last_weekday(year, 5, 0),              # Memorial Day (last Mon May)
+        _observed(date(year, 6, 19)),           # Juneteenth
+        _observed(date(year, 7, 4)),            # Independence Day
+        _nth_weekday(year, 9, 0, 1),            # Labor Day (1st Mon Sep)
+        _nth_weekday(year, 11, 3, 4),           # Thanksgiving (4th Thu Nov)
+        _observed(date(year, 12, 25)),          # Christmas Day
+    }
+    # If next year's Jan 1 falls on Saturday, NYSE observes it on Dec 31 of this year
+    if date(year + 1, 1, 1).weekday() == 5:
+        hols.add(date(year, 12, 31))
+    return hols
+
+
+def is_us_trading_day(d: date) -> bool:
+    return d.weekday() < 5 and d not in us_market_holidays(d.year)
+
+
 def last_post_close_slot(now=None) -> datetime:
-    """Return the most recent weekday 17:15 US/Eastern timestamp <= now."""
+    """Return the most recent US trading-day 17:15 US/Eastern timestamp <= now."""
     cur = (now or datetime.now(UTC)).astimezone(US_EASTERN)
     candidate = cur.replace(hour=17, minute=15, second=0, microsecond=0)
     if cur < candidate:
         candidate -= timedelta(days=1)
-    while candidate.weekday() >= 5:  # Sat=5, Sun=6
+    while not is_us_trading_day(candidate.date()):
         candidate -= timedelta(days=1)
     return candidate.astimezone(UTC)
 
 
-def run_with_retry(job_id: str, cfg=None, cache=None, *, retries: int = 1, retry_delay: float = 15.0, **kwargs):
+def run_with_retry(
+    job_id: str,
+    cfg=None,
+    cache=None,
+    *,
+    retries: int = 1,
+    retry_delay: float = 15.0,
+    skip_holiday: bool = False,
+    **kwargs,
+):
     """Execute a scheduler job and perform a delayed retry if it ends in total error."""
+    if skip_holiday and job_id in ("market_update", "form4_update", "daily_report"):
+        today_et = datetime.now(US_EASTERN).date()
+        if not is_us_trading_day(today_et):
+            resolved_cfg = cfg or load()
+            return _record_run(
+                resolved_cfg.root,
+                job_id,
+                "skipped",
+                f"美股休市日（{today_et.isoformat()} 假日/周末），跳过盘后任务",
+            )
     fn = JOB_FUNCS[job_id]
     entry = fn(cfg=cfg, cache=cache, **kwargs)
     attempt = 0
@@ -319,7 +395,7 @@ def build_scheduler(cfg=None, *, background=False, include_ai=True):
     for spec in JOB_SPECS:
         jid = spec["id"]
         # Keep cfg=None when omitted so every scheduled run reloads the latest .env
-        kwargs = {"job_id": jid, "cfg": cfg, "retries": 1, "retry_delay": 30.0}
+        kwargs = {"job_id": jid, "cfg": cfg, "retries": 1, "retry_delay": 30.0, "skip_holiday": True}
         if jid == "daily_report":
             kwargs["include_ai"] = include_ai
         sched.add_job(

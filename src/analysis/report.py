@@ -10,6 +10,7 @@ from src.config import ROOT
 from src.providers.edgar import Edgar
 from src.providers.market import Market, parse_trade_date
 from src.storage.cache import Unavailable
+from src.storage.db import atomic_write_text
 from src.storage.watchlist import load_watchlist
 
 REPORT_NAME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_watchlist\.md$")
@@ -640,9 +641,7 @@ def generate_watchlist_report(
     out_dir = cfg.root / "reports"
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / f"{day}_watchlist.md"
-    tmp = out_path.with_suffix(".tmp")
-    tmp.write_text(full_markdown, encoding="utf8")
-    tmp.replace(out_path)
+    atomic_write_text(out_path, full_markdown)
 
     return ReportResult(
         path=out_path,

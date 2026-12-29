@@ -11,7 +11,7 @@ from src.config import ROOT, load, save_credentials
 from src.providers.edgar import Edgar
 from src.providers import horizon
 from src.storage.cache import Cache, Unavailable
-from src.storage.db import database
+from src.storage.db import atomic_write_text, database
 from src.storage.watchlist import load_watchlist, save_watchlist
 
 os.environ.setdefault("MPLCONFIGDIR", str(ROOT / "data/mpl"))
@@ -43,7 +43,7 @@ def translate(df):
     path = ROOT.parents[1] / "Horizon"
     with TRANSLATE_LOCK:
         file = ROOT / "data/news_zh.json"
-        known = json.loads(file.read_text()) if file.exists() else {}
+        known = json.loads(file.read_text(encoding="utf8")) if file.exists() else {}
         new = [s for s in df["新闻标题"] if s not in known]
         if new:
             r = subprocess.run(
@@ -56,9 +56,7 @@ def translate(df):
                 timeout=60,
             )
             known.update(zip(new, json.loads(r.stdout), strict=True))
-            tmp = file.with_suffix(".tmp")
-            tmp.write_text(json.dumps(known, ensure_ascii=False))
-            tmp.replace(file)
+            atomic_write_text(file, json.dumps(known, ensure_ascii=False))
         df.insert(0, "中文机译", [known.get(s) for s in df["新闻标题"]])
 
 
@@ -131,7 +129,8 @@ class Handler(BaseHTTPRequestHandler):
             file, mime = assets[self.path]
             return self.reply((ROOT / "src/app" / file).read_bytes(), mime=mime)
         if self.path == "/stream":
-            return self.reply(horizon.snapshot())
+            snap = horizon.snapshot()
+            return self.reply(snap, 503 if "error" in snap else 200)
         if self.path == "/watchlist":
             return self.reply({"symbols": load_watchlist()})
         if self.path.startswith("/search"):
@@ -213,7 +212,8 @@ class Handler(BaseHTTPRequestHandler):
                     }
                 )
             if self.path == "/stream":
-                return self.reply(horizon.refresh(data.get("force") is True))
+                snap = horizon.refresh(data.get("force") is True)
+                return self.reply(snap, 503 if "error" in snap else 200)
             if self.path == "/settings":
                 with LOCK:
                     try:

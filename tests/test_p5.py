@@ -771,3 +771,77 @@ def test_delisted_flag_etf_financials_msg_and_brk_b_finviz(tmp_path):
 
     df_peers, _ = Market(cfg, cache, "BRK.B").peers()
     assert df_peers["同业代码"].tolist() == ["JPM", "CB", "PGR"]
+
+
+def test_concurrent_watchlist_writes_never_collide(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from src.storage.watchlist import load_watchlist, save_watchlist
+
+    def write_one(i):
+        return save_watchlist(["NVDA", f"S{i}"], tmp_path)
+
+    with ThreadPoolExecutor(max_workers=12) as pool:
+        results = list(pool.map(write_one, range(24)))
+    assert len(results) == 24
+    final = load_watchlist(tmp_path)
+    assert final[0] == "NVDA" and len(final) == 2
+
+
+def test_corrupted_cache_self_heals_automatically(tmp_path):
+    cfg = load(tmp_path)
+    good_html = """<html><p>Financials in millions USD.</p>
+    <table><tr><th>Fiscal Year</th><th>FY 2026</th></tr>
+    <tr><td>Revenue</td><td>100,000</td></tr></table></html>"""
+    calls = {"n": 0}
+
+    def handler(req):
+        calls["n"] += 1
+        return httpx.Response(200, text=good_html)
+
+    cache = Cache(tmp_path / "heal.sqlite3", httpx.MockTransport(handler))
+    url = "https://stockanalysis.com/stocks/nvda/financials/"
+    # Seed valid cache, then corrupt cached body (keeping valid timestamp inside 6h TTL)
+    df1, _ = Market(cfg, cache, "NVDA").financials()
+    assert len(df1) == 1 and calls["n"] == 1
+    with sqlite3.connect(cache.path) as db:
+        db.execute("UPDATE responses SET body=? WHERE url=?", (b"<html><table>corrupted</table></html>", url))
+    cache.next.clear()
+    # Must self-heal automatically instead of returning 503 for 6 hours
+    df2, _ = Market(cfg, cache, "NVDA").financials()
+    assert len(df2) == 1 and calls["n"] == 2
+
+
+def test_us_market_holidays_and_stale_financials_and_forecast_meta(tmp_path):
+    from datetime import date
+    from src.scheduler import is_us_trading_day, last_post_close_slot
+
+    # Christmas 2026 (Fri) and New Year's Day 2027 (Fri) are US market holidays
+    assert not is_us_trading_day(date(2026, 12, 25))
+    assert not is_us_trading_day(date(2027, 1, 1))
+    assert not is_us_trading_day(date(2026, 4, 3))  # Good Friday 2026
+    assert is_us_trading_day(date(2026, 12, 24))
+    # On Christmas evening ET, last_post_close_slot must step back to Dec 24
+    xmas_evening = datetime(2026, 12, 25, 23, 0, tzinfo=UTC)  # 18:00 ET
+    assert last_post_close_slot(xmas_evening) == datetime(2026, 12, 24, 22, 15, tzinfo=UTC)
+
+    cfg = load(tmp_path)
+    stale_fin_html = """<html><p>Financials in millions USD.</p>
+    <table><tr><th>Fiscal Year</th><th>FY 2022</th></tr>
+    <tr><td>Revenue</td><td>7,000</td></tr></table></html>"""
+    fc_html = """<html><p>According to 31 analysts polled. Financial currency is CNY.</p>
+    <table><tr><th>Revenue</th><th>2026</th></tr><tr><td>Avg</td><td>126.7B</td></tr></table>
+    <table><tr><th>EPS</th><th>2026</th></tr><tr><td>Avg</td><td>34.26</td></tr></table></html>"""
+
+    def handler(req):
+        if "/financials/" in str(req.url):
+            return httpx.Response(200, text=stale_fin_html)
+        return httpx.Response(200, text=fc_html)
+
+    cache = Cache(tmp_path / "meta.sqlite3", httpx.MockTransport(handler))
+    df_fin, _ = Market(cfg, cache, "SIVB").financials()
+    assert df_fin.attrs.get("stale_financials") is True
+    assert "FY 2022" in df_fin.attrs["warning"]
+
+    df_fc, _ = Market(cfg, cache, "BIDU").forecasts()
+    assert df_fc.attrs["currency"] == "CNY" and df_fc.attrs["analysts"] == 31
+    assert "CNY" in df_fc.attrs["warning"] and "31 位分析师" in df_fc.attrs["warning"]

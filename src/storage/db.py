@@ -1,4 +1,6 @@
+import os
 import sqlite3
+import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -9,6 +11,22 @@ TABLES = {
     "financial_snapshots": "财务快照",
     "sources": "来源记录",
 }
+
+
+def atomic_write_text(path, text: str) -> None:
+    """Concurrency-safe atomic write using a unique temporary file in the same directory."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=target.parent, prefix=f".{target.name}.", suffix=".tmp"
+    )
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf8") as fp:
+            fp.write(text)
+        os.replace(tmp, target)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 @contextmanager

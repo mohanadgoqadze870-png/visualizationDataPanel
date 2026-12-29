@@ -1,3 +1,4 @@
+import json
 import sqlite3
 import threading
 import time
@@ -9,6 +10,20 @@ from urllib.parse import urlencode, urljoin, urlsplit
 import httpx
 
 from src.providers.base import SourceMeta
+
+
+class _CachedResponse:
+    """Minimal httpx.Response-like wrapper for validating cached bytes."""
+
+    def __init__(self, content: bytes):
+        self.content = content
+
+    @property
+    def text(self) -> str:
+        return self.content.decode("utf8", "replace")
+
+    def json(self):
+        return json.loads(self.content)
 
 
 class Unavailable(Exception):
@@ -37,6 +52,11 @@ class Cache:
             CREATE TABLE IF NOT EXISTS responses(url TEXT PRIMARY KEY, at REAL NOT NULL, body BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS usage(day TEXT PRIMARY KEY, n INTEGER NOT NULL);
             """)
+
+    def evict(self, url: str) -> None:
+        with sqlite3.connect(self.path) as db:
+            db.execute("DELETE FROM responses WHERE url=?", (url,))
+        self.errors.pop(url, None)
 
     @contextmanager
     def force_refresh(self, enabled=True):
@@ -103,7 +123,18 @@ class Cache:
                 return body, meta, state, error
 
             if old and not bypass and time.time() - old[0] < ttl:
-                return pack(*old, "缓存")
+                cache_ok = bool(old[1])
+                if cache_ok and valid is not None:
+                    try:
+                        cache_ok = bool(valid(_CachedResponse(old[1])))
+                    except Exception:
+                        cache_ok = False
+                if cache_ok:
+                    return pack(*old, "缓存")
+                # Self-heal corrupted cache entry: evict and re-fetch fresh
+                with sqlite3.connect(self.path) as db:
+                    db.execute("DELETE FROM responses WHERE url=?", (public,))
+                old = None
             try:
                 if bypass:
                     self.errors.pop(public, None)

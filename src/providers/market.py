@@ -250,23 +250,29 @@ class Market:
             return False
 
     def financials(self):
-        try:
-            packet = self.stock("financials")
-        except Unavailable as exc:
-            if "HTTP 404" in str(exc) and self._is_etf():
-                raise Unavailable(
-                    f"{self.symbol} 为 ETF 基金，无传统上市公司年度财报（可查看行情、回测与组合风险）"
-                ) from None
-            raise
-        soup = html(packet)
-        page_txt = soup.get_text(" ", strip=True)
-        m_unit = re.search(
-            r"in\s+(millions|thousands|billions)\s+([A-Z]{3})\b",
-            page_txt,
-            re.IGNORECASE,
-        )
-        if not m_unit:
-            raise Unavailable("未确认报表币种和单位")
+        for attempt in range(2):
+            try:
+                with self.cache.force_refresh(attempt > 0):
+                    packet = self.stock("financials")
+            except Unavailable as exc:
+                if "HTTP 404" in str(exc) and self._is_etf():
+                    raise Unavailable(
+                        f"{self.symbol} 为 ETF 基金，无传统上市公司年度财报（可查看行情、回测与组合风险）"
+                    ) from None
+                raise
+            soup = html(packet)
+            page_txt = soup.get_text(" ", strip=True)
+            m_unit = re.search(
+                r"in\s+(millions|thousands|billions)\s+([A-Z]{3})\b",
+                page_txt,
+                re.IGNORECASE,
+            )
+            if not m_unit:
+                if packet[2] == "缓存" and attempt == 0:
+                    self.cache.evict(packet[1].endpoint)
+                    continue
+                raise Unavailable("未确认报表币种和单位")
+            break
         unit_en = m_unit.group(1).lower()
         currency = m_unit.group(2).upper()
         unit_zh = {"millions": "百万", "thousands": "千", "billions": "十亿"}[unit_en]
@@ -298,16 +304,33 @@ class Market:
                 row[name] = v if v not in ("-", "Pro") else None
             if any(list(row.values())[1:]):
                 rows.append(row)
-        warn = (
-            f"财报按 {currency}（{unit_zh}）披露，美股交易价按 USD 计价，跨币种对比需注意汇率。"
-            if currency != "USD"
-            else ""
-        )
+        warns = []
+        extra = {"currency": currency, "unit": unit_zh}
+        if currency != "USD":
+            warns.append(
+                f"财报按 {currency}（{unit_zh}）披露，美股交易价按 USD 计价，跨币种对比需注意汇率。"
+            )
+        # Flag stale/delisted financials when latest fiscal year is >= 2 years old and no TTM exists
+        has_ttm = any(str(r.get("财年", "")).startswith("TTM") for r in rows)
+        fy_years = [
+            int(m.group(1))
+            for r in rows
+            for m in [re.search(r"FY\s*(\d{4})", str(r.get("财年", "")))]
+            if m
+        ]
+        if not has_ttm and fy_years:
+            latest_fy = max(fy_years)
+            if datetime.now(UTC).year - latest_fy >= 2:
+                extra["stale_financials"] = True
+                extra["latest_fiscal_year"] = latest_fy
+                warns.append(
+                    f"⚠ 最新财报停留在 FY {latest_fy}（已超 2 年未更新，标的可能已退市或停报）。"
+                )
         return result(
             packet,
             rows,
-            warn,
-            extra_attrs={"currency": currency, "unit": unit_zh},
+            " · ".join(warns),
+            extra_attrs=extra,
         )
 
     def forecasts(self):
@@ -319,8 +342,14 @@ class Market:
                     f"{self.symbol} 为 ETF 基金，无卖方分析师盈利预期（可查看行情、回测与组合风险）"
                 ) from None
             raise
+        soup = html(packet)
+        page_txt = soup.get_text(" ", strip=True)
+        m_cur = re.search(r"Financial currency is\s+([A-Z]{3})\b", page_txt, re.I)
+        currency = m_cur.group(1).upper() if m_cur else "USD"
+        m_ana = re.search(r"According to\s+(\d+)\s+analysts?", page_txt, re.I)
+        analysts = int(m_ana.group(1)) if m_ana else None
         rows = {}
-        for t in html(packet).select("table"):
+        for t in soup.select("table"):
             grid = cells(t)
             if not grid or not grid[0] or grid[0][0] not in ("EPS", "Revenue"):
                 continue
@@ -331,10 +360,22 @@ class Market:
                 for year, val in zip(grid[0][1:], r[1:]):
                     if val not in ("", "-", "Pro", "Upgrade") and re.search(r"\d", val):
                         rows.setdefault(year, {"预测财年": year})[metric] = val
+        fetched_day = packet[1].fetched_at.date().isoformat()
+        bits = [
+            f"币种 {currency}",
+            *( [f"覆盖 {analysts} 位分析师"] if analysts else [] ),
+            f"抓取日 {fetched_day}",
+        ]
+        note = f"分析师一致预期（{' · '.join(bits)}），非实际业绩。B 表示十亿，M 表示百万。"
         return result(
             packet,
             list(rows.values()),
-            "分析师预期，非实际业绩。B 表示十亿，M 表示百万。",
+            note,
+            extra_attrs={
+                "currency": currency,
+                "analysts": analysts,
+                "updated_date": fetched_day,
+            },
         )
 
     def finviz(self):

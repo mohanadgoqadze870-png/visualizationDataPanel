@@ -928,7 +928,10 @@ const pageRenderers={
   }
   if(!forecasts.error&&forecasts.rows?.length){
    const fcCols=Object.keys(forecasts.rows[0]);
-   table(dGrid,'分析师一致盈利预期',fcCols,forecasts.rows.map(r=>fcCols.map(k=>r[k]??'—')),{sub:'B=十亿，M=百万；仅为市场预期，非业绩承诺'});
+   const fcCur=forecasts.currency||'USD';
+   const fcAna=forecasts.analysts?('覆盖 '+forecasts.analysts+' 位分析师 · '):'';
+   const fcUpd=forecasts.updated_date?('抓取日 '+forecasts.updated_date+' · '):'';
+   table(dGrid,'分析师一致盈利预期（'+fcCur+'）',fcCols,forecasts.rows.map(r=>fcCols.map(k=>r[k]??'—')),{sub:fcAna+fcUpd+'B=十亿，M=百万；仅为市场预期，非业绩承诺'});
   }else{
    panel('分析师一致盈利预期','',dGrid).append(el('div',forecasts.error||'暂无分析师预期数据。','empty-note'));
   }
