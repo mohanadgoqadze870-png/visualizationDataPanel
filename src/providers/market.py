@@ -63,13 +63,24 @@ class Market:
         return self.cache.get(self.cfg, *args, **kwargs)
 
     def stock(self, page):
-        return self.get(
-            "Stock Analysis",
-            f"https://stockanalysis.com/stocks/{self.symbol.lower()}/{page}/",
-            3600 * 6,
-            valid=lambda r: "<table" in r.text,
-            note="公开页面，可能延迟，仅供研究",
-        )
+        try:
+            return self.get(
+                "Stock Analysis",
+                f"https://stockanalysis.com/stocks/{self.symbol.lower()}/{page}/",
+                3600 * 6,
+                valid=lambda r: "<table" in r.text,
+                note="公开页面，可能延迟，仅供研究",
+            )
+        except Unavailable as exc:
+            if "HTTP 301" in str(exc) or "HTTP 302" in str(exc):
+                return self.get(
+                    "Stock Analysis",
+                    f"https://stockanalysis.com/etf/{self.symbol.lower()}/{page}/",
+                    3600 * 6,
+                    valid=lambda r: "<table" in r.text,
+                    note="公开页面（ETF），可能延迟，仅供研究",
+                )
+            raise
 
     def yahoo(self):
         packet = self.get(
@@ -344,14 +355,27 @@ class Market:
         return result(packet, rows)
 
     def stockanalysis_news(self):
-        packet = self.get(
-            "Stock Analysis",
-            f"https://stockanalysis.com/stocks/{self.symbol.lower()}/",
-            3600,
-            valid=lambda r: "<h3" in r.text,
-            note="公开页面备用新闻，可能延迟，仅供研究",
-            timeout=8.0,
-        )
+        try:
+            packet = self.get(
+                "Stock Analysis",
+                f"https://stockanalysis.com/stocks/{self.symbol.lower()}/",
+                3600,
+                valid=lambda r: "<h3" in r.text,
+                note="公开页面备用新闻，可能延迟，仅供研究",
+                timeout=8.0,
+            )
+        except Unavailable as exc:
+            if "HTTP 301" in str(exc) or "HTTP 302" in str(exc):
+                packet = self.get(
+                    "Stock Analysis",
+                    f"https://stockanalysis.com/etf/{self.symbol.lower()}/",
+                    3600,
+                    valid=lambda r: "<h3" in r.text,
+                    note="公开页面备用新闻（ETF），可能延迟，仅供研究",
+                    timeout=8.0,
+                )
+            else:
+                raise
         now_et = packet[1].fetched_at.astimezone(ZoneInfo("America/New_York"))
         rows = []
         seen = set()

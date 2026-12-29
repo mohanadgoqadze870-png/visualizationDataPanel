@@ -709,3 +709,26 @@ def test_404_error_message_distinguishes_invalid_ticker(tmp_path):
     cache = Cache(tmp_path / "notfound.sqlite3", httpx.MockTransport(lambda req: httpx.Response(404)))
     with pytest.raises(Unavailable, match="未找到该股票代码"):
         cache.get(cfg, "Stock Analysis", "https://stockanalysis.com/stocks/zzzzzz/history/", 3600)
+
+
+def test_etf_history_redirects_from_stocks_to_etf_path(tmp_path):
+    cfg = load(tmp_path)
+    etf_html = """<html><table>
+    <tr><th>Date</th><th>Open</th><th>High</th><th>Low</th><th>Close</th><th>Adj. Close</th><th>Change</th><th>Volume</th></tr>
+    <tr><td>Dec 28, 2026</td><td>328.98</td><td>329.51</td><td>328.05</td><td>329.02</td><td>329.02</td><td>-1.03%</td><td>5,867,356</td></tr>
+    </table></html>"""
+
+    def handler(req):
+        u = str(req.url)
+        if "query1.finance.yahoo.com" in u:
+            return httpx.Response(429)
+        if "/stocks/gld/history/" in u:
+            return httpx.Response(301, headers={"Location": "/etf/gld/history/"})
+        if "/etf/gld/history/" in u:
+            return httpx.Response(200, text=etf_html)
+        return httpx.Response(404)
+
+    cache = Cache(tmp_path / "etf.sqlite3", httpx.MockTransport(handler))
+    df, meta = Market(cfg, cache, "GLD").prices()
+    assert meta.source == "Stock Analysis" and "/etf/gld/history/" in meta.endpoint
+    assert df["日期"].iloc[0] == "2026-12-28" and df["复权收盘"].iloc[0] == 329.02
