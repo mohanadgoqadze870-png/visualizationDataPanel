@@ -216,13 +216,21 @@ def test_http_server_security_and_p4_endpoints(tmp_path, monkeypatch):
             trav = client.get("/report", params={"name": "../.env"})
             assert trav.status_code == 404
 
-            # Invalid ticker returns clean error JSON
+            # Invalid ticker returns HTTP 400 with clean error JSON
             bad = client.post(
                 "/analysis",
                 json={"module": "backtest", "symbol": "BAD TICKER!"},
                 headers={"Origin": origin, "X-Panel": tok},
             )
-            assert bad.status_code == 200 and "error" in bad.json()
+            assert bad.status_code == 400 and bad.json()["code"] == "invalid_request"
+
+            # Missing API key returns HTTP 400 with code=missing_key
+            nokey = client.post(
+                "/data",
+                json={"symbol": "NVDA", "field": "fmp"},
+                headers={"Origin": origin, "X-Panel": tok},
+            )
+            assert nokey.status_code == 400 and nokey.json()["code"] == "missing_key"
     finally:
         server.shutdown()
         server.server_close()
@@ -582,3 +590,83 @@ def test_news_extracts_publish_timestamp_and_outlet(tmp_path):
         "2026-12-26 16:04 ET",
     ]
     assert df["媒体"].tolist() == ["MarketWatch", "Yahoo Finance", "WSJ"]
+
+
+def test_fred_host_fast_fail_prevents_4x_timeout(tmp_path):
+    cfg = load(tmp_path)
+    calls = {"n": 0}
+
+    def handler(req):
+        calls["n"] += 1
+        raise httpx.ReadTimeout("simulated FRED timeout")
+
+    cache = Cache(tmp_path / "fred.sqlite3", httpx.MockTransport(handler))
+    with pytest.raises(Unavailable, match="未能读取 FRED"):
+        analyze(cache, cfg, {"module": "macro", "symbol": "NVDA"})
+    # Host cooldown ensures only the first FRED request waits for timeout; the other 3 fail fast
+    assert calls["n"] == 1
+
+
+def test_stale_finviz_news_switches_to_newer_stockanalysis_news(tmp_path):
+    cfg = load(tmp_path)
+    stale_finviz = """<html><table class="snapshot-table2"></table>
+    <table id="news-table">
+      <tr><td>Dec-01-25 08:50AM</td><td><a class="tab-link-news" href="https://example.org/old">Very old headline</a><div class="news-link-right"><span>(OldWire)</span></div></td></tr>
+    </table></html>"""
+    fresh_sa = """<html><div><div>
+      <h3><a href="https://www.nasdaq.com/articles/bidu-fresh">Fresh Baidu repurchase update</a></h3>
+      <div>2 days ago - Nasdaq</div>
+    </div></div></html>"""
+
+    def handler(req):
+        if "finviz.com" in str(req.url):
+            return httpx.Response(200, text=stale_finviz)
+        return httpx.Response(200, text=fresh_sa)
+
+    cache = Cache(tmp_path / "news_fb.sqlite3", httpx.MockTransport(handler))
+    df, meta = Market(cfg, cache, "BIDU").news()
+    assert meta.source == "Stock Analysis"
+    assert df["新闻标题"].iloc[0] == "Fresh Baidu repurchase update"
+    assert df["媒体"].iloc[0] == "Nasdaq"
+
+
+def test_scheduler_run_with_retry_recovers_from_transient_error(tmp_path, monkeypatch):
+    from src import scheduler
+
+    cfg = load(tmp_path)
+    attempts = {"n": 0}
+
+    def flaky(cfg=None, cache=None):
+        attempts["n"] += 1
+        st = "error" if attempts["n"] == 1 else "ok"
+        return scheduler._record_run(cfg.root, "form4_update", st, f"try {attempts['n']}")
+
+    monkeypatch.setitem(scheduler.JOB_FUNCS, "form4_update", flaky)
+    entry = scheduler.run_with_retry("form4_update", cfg, Cache(tmp_path / "r.sqlite3"), retries=1, retry_delay=0)
+    assert attempts["n"] == 2 and entry["status"] == "ok"
+
+
+def test_news_translation_warning_preserves_stale_reason(tmp_path, monkeypatch):
+    cfg = load(tmp_path)
+    html = """<html><table class="snapshot-table2"></table>
+    <table id="news-table">
+      <tr><td>Today 08:55PM</td><td><a class="tab-link-news" href="https://example.org/n1">Headline one</a></td></tr>
+    </table></html>"""
+    calls = {"n": 0}
+
+    def handler(req):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(200, text=html)
+        raise httpx.ConnectError("offline")
+
+    cache = Cache(tmp_path / "w.sqlite3", httpx.MockTransport(handler))
+    # Populate cache, then expire it so second call hits stale cache with warning
+    Market(cfg, cache, "NVDA").news()
+    with sqlite3.connect(cache.path) as db:
+        db.execute("UPDATE responses SET at=1")
+    cache.next.clear()
+    monkeypatch.setattr(p1, "translate", lambda df: (_ for _ in ()).throw(RuntimeError("no translator")))
+    out = p1.query(cache, cfg, "NVDA", "news")
+    assert out["stale"] is True
+    assert "网络异常" in out["warning"] and "本地翻译暂不可用" in out["warning"]

@@ -76,7 +76,9 @@ def query(cache, cfg, symbol, field):
         try:
             translate(df)
         except Exception:
-            df.attrs["warning"] = "本地翻译暂不可用，保留英文"
+            df.attrs["warning"] = " · ".join(
+                filter(None, [df.attrs.get("warning"), "本地翻译暂不可用，保留英文"])
+            )
     return dict(
         rows=json.loads(df.to_json(orient="records", force_ascii=False)),
         source=m.source,
@@ -254,9 +256,21 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(output)
             self.reply({}, 404)
         except Unavailable as e:
-            self.reply({"error": str(e)})
+            msg = str(e)
+            if "请先填写" in msg:
+                self.reply({"error": msg, "code": "missing_key"}, 400)
+            elif any(
+                k in msg
+                for k in ("格式不正确", "请输入", "请选择", "未知", "必须", "须高于")
+            ):
+                self.reply({"error": msg, "code": "invalid_request"}, 400)
+            else:
+                self.reply({"error": msg, "code": "unavailable"}, 503)
         except Exception:
-            self.reply({"error": "数据格式变化或本地处理失败，未填入估算值。"})
+            self.reply(
+                {"error": "数据格式变化或本地处理失败，未填入估算值。", "code": "internal_error"},
+                500,
+            )
 
 
 if __name__ == "__main__":

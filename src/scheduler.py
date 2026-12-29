@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import sys
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -241,35 +242,74 @@ def last_post_close_slot(now=None) -> datetime:
     return candidate.astimezone(UTC)
 
 
-def catch_up_missed_jobs(cfg=None, cache=None, *, include_ai=True, now=None) -> list[str]:
-    """Run missed post-close update/report jobs once after overnight sleep or restart."""
+def run_with_retry(job_id: str, cfg=None, cache=None, *, retries: int = 1, retry_delay: float = 15.0, **kwargs):
+    """Execute a scheduler job and perform a delayed retry if it ends in total error."""
+    fn = JOB_FUNCS[job_id]
+    entry = fn(cfg=cfg, cache=cache, **kwargs)
+    attempt = 0
+    while entry.get("status") == "error" and attempt < retries:
+        attempt += 1
+        LOG.warning("任务 %s 失败，%ss 后自动重试（第 %d/%d 次）", job_id, retry_delay, attempt, retries)
+        if retry_delay > 0:
+            time.sleep(retry_delay)
+        if cache is not None:
+            cache.errors.clear()
+        entry = fn(cfg=cfg, cache=cache, **kwargs)
+    return entry
+
+
+def catch_up_missed_jobs(
+    cfg=None,
+    cache=None,
+    *,
+    include_ai=True,
+    now=None,
+    retry_delay: float = 15.0,
+) -> list[str]:
+    """Run missed or previously failed post-close update/report jobs once after sleep/restart."""
     resolved_cfg = cfg or load()
     cache = cache or _make_cache(resolved_cfg)
-    slot = last_post_close_slot(now)
+    ref_now = now or datetime.now(UTC)
+    slot = last_post_close_slot(ref_now)
     state = load_status(resolved_cfg.root).get("jobs", {})
     ran = []
 
     def needs_run(job_id: str) -> bool:
-        raw = state.get(job_id, {}).get("last_run")
+        rec = state.get(job_id, {})
+        raw = rec.get("last_run")
         if not raw:
             return True
         try:
             last_dt = datetime.fromisoformat(raw)
             if last_dt.tzinfo is None:
                 last_dt = last_dt.replace(tzinfo=UTC)
-            return last_dt < slot
+            if last_dt < slot:
+                return True
+            # Retry jobs stuck in total error after a 2-minute cooldown
+            if rec.get("status") == "error" and (ref_now - last_dt).total_seconds() >= 120:
+                return True
+            return False
         except ValueError:
             return True
 
     if needs_run("market_update"):
-        job_market_update(resolved_cfg, cache)
+        run_with_retry("market_update", resolved_cfg, cache, retries=1, retry_delay=retry_delay)
         ran.append("market_update")
     if needs_run("form4_update"):
-        job_form4_update(resolved_cfg, cache)
+        run_with_retry("form4_update", resolved_cfg, cache, retries=1, retry_delay=retry_delay)
         ran.append("form4_update")
-    if needs_run("daily_report"):
-        job_daily_report(resolved_cfg, cache, include_ai=include_ai)
-        ran.append("daily_report")
+    if needs_run("daily_report") or any(x in ran for x in ("market_update", "form4_update")):
+        # Also re-generate today's report if upstream market/form4 just recovered from error
+        if needs_run("daily_report") or state.get("daily_report", {}).get("status") == "error":
+            run_with_retry(
+                "daily_report",
+                resolved_cfg,
+                cache,
+                retries=1,
+                retry_delay=retry_delay,
+                include_ai=include_ai,
+            )
+            ran.append("daily_report")
     return ran
 
 
@@ -278,13 +318,12 @@ def build_scheduler(cfg=None, *, background=False, include_ai=True):
     sched = cls(timezone=US_EASTERN)
     for spec in JOB_SPECS:
         jid = spec["id"]
-        fn = JOB_FUNCS[jid]
         # Keep cfg=None when omitted so every scheduled run reloads the latest .env
-        kwargs = {"cfg": cfg}
+        kwargs = {"job_id": jid, "cfg": cfg, "retries": 1, "retry_delay": 30.0}
         if jid == "daily_report":
             kwargs["include_ai"] = include_ai
         sched.add_job(
-            fn,
+            run_with_retry,
             trigger=CronTrigger(timezone=US_EASTERN, **spec["trigger"]),
             id=jid,
             name=spec["name"],

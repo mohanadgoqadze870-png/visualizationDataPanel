@@ -57,6 +57,7 @@ class Cache:
         note="仅供个人研究",
         valid=None,
         force=False,
+        timeout=None,
     ):
         bypass = bool(force or getattr(self._tls, "force", False))
         host = urlsplit(url).hostname
@@ -125,8 +126,16 @@ class Cache:
                         1 / cfg.sec_rps if sec else 1.1
                     )
                     try:
-                        r = self.client.get(url, params=params, headers=headers)
+                        req_kwargs = {"params": params, "headers": headers}
+                        if timeout is not None:
+                            req_kwargs["timeout"] = timeout
+                        r = self.client.get(url, **req_kwargs)
                     except httpx.HTTPError:
+                        if host == "fred.stlouisfed.org":
+                            self.errors["host:" + host] = (
+                                time.monotonic() + 20,
+                                "FRED 公开源连接超时（20秒冷却中）",
+                            )
                         raise Unavailable("网络异常或请求超时") from None
                     if r.status_code == 429:
                         self.next[group] = time.monotonic() + 1

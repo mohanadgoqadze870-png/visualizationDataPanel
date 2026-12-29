@@ -514,19 +514,20 @@ function renderPeersSection(sec,d,err){
   sec.append(el('div',err||'同业对比数据暂不可用。','empty-note'));
   return;
  }
- const a=d.rows[0],names=d.rows.map(r=>r.symbol);
+ const a=d.rows[0],peersOnly=d.rows.slice(1),peerCount=peersOnly.length,names=d.rows.map(r=>r.symbol);
+ const refLabel=peerCount===1?'单一同业 '+peersOnly[0].symbol+'（仅 1 家）':'同业中位数（'+peerCount+' 家）';
  const relText=(val,med,isPct=false)=>{
   if(!Number.isFinite(val)||!Number.isFinite(med))return {delta:'缺同业参照',deltaTone:'neutral'};
   if(isPct){const diff=val-med;return {delta:(diff>=0?'领先 +':'落后 ')+fmt(diff,' pct',1),deltaTone:diff>=0?'up':'down'}}
-  if(med<=0)return {delta:'中位数 '+fmt(med,'×'),deltaTone:'neutral'};
+  if(med<=0)return {delta:refLabel+' '+fmt(med,'×'),deltaTone:'neutral'};
   const r=(val/med-1)*100;
   return {delta:(r<=0?'折价 ':'溢价 ')+fmt(Math.abs(r),'%',1),deltaTone:r<=0?'up':'warn'};
  };
  kpiGrid(sec,[
-  {label:'市盈率 (PE)',value:fmt(a.pe,'×'),...relText(a.pe,d.median.pe,false),sub:'同业中位数 '+fmt(d.median.pe,'×'),tip:'市值与过去 12 个月净利润之比；折价需结合增速与周期判断。'},
-  {label:'市销率 (PS)',value:fmt(a.ps,'×'),...relText(a.ps,d.median.ps,false),sub:'同业中位数 '+fmt(d.median.ps,'×'),tip:'市值与营业收入之比，适用于对比盈利波动或亏损同业。'},
-  {label:'净利率',value:pct(a.margin),...relText(a.margin,d.median.margin,true),sub:'同业中位数 '+pct(d.median.margin),tip:'净利润占营业收入的比例，反映定价权与成本控制能力。'},
-  {label:'净资产收益率 (ROE)',value:pct(a.roe),...relText(a.roe,d.median.roe,true),sub:'同业中位数 '+pct(d.median.roe),tip:'净利润与股东权益之比，衡量资本回报效率。'}
+  {label:'市盈率 (PE)',value:fmt(a.pe,'×'),...relText(a.pe,d.median.pe,false),sub:refLabel+' '+fmt(d.median.pe,'×'),tip:'市值与过去 12 个月净利润之比；折价需结合增速与周期判断。'},
+  {label:'市销率 (PS)',value:fmt(a.ps,'×'),...relText(a.ps,d.median.ps,false),sub:refLabel+' '+fmt(d.median.ps,'×'),tip:'市值与营业收入之比，适用于对比盈利波动或亏损同业。'},
+  {label:'净利率',value:pct(a.margin),...relText(a.margin,d.median.margin,true),sub:refLabel+' '+pct(d.median.margin),tip:'净利润占营业收入的比例，反映定价权与成本控制能力。'},
+  {label:'净资产收益率 (ROE)',value:pct(a.roe),...relText(a.roe,d.median.roe,true),sub:refLabel+' '+pct(d.median.roe),tip:'净利润与股东权益之比，衡量资本回报效率。'}
  ]);
  const plots=el('div','','plots-grid even');sec.append(plots);
  bars(plots,'市盈率对比（当前 vs 远期预期）',names,[['当前 PE',d.rows.map(r=>r.pe)],['预期 PE',d.rows.map(r=>r.forward)]],{unit:'×',sub:'亏损标的当前 PE 为空，不填 0'});
@@ -544,12 +545,12 @@ function renderPeersSection(sec,d,err){
  }));
  rows.push({
   cells:[
-   {text:'同业中位数（不含 '+a.symbol+'）',cls:'muted-cell'},
+   {text:peerCount===1?'单一同业参照（仅 '+peersOnly[0].symbol+'，非多数中位数）':'同业中位数（'+peerCount+' 家，不含 '+a.symbol+'）',cls:'muted-cell'},
    fmt(d.median.pe,'×'),fmt(d.median.forward,'×'),fmt(d.median.ps,'×'),
    pct(d.median.margin),pct(d.median.roe),signedPct(d.median.change)
   ]
  });
- table(sec,'同业核心财务横评',['股票','当前市盈率','预期市盈率','市销率','净利率','ROE','52 周涨跌'],rows,{sub:'中位数仅纳入有效观测值，缺失值显示为 —'});
+ table(sec,'同业核心财务横评',['股票','当前市盈率','预期市盈率','市销率','净利率','ROE','52 周涨跌'],rows,{sub:peerCount===1?'当前仅抓取到 1 家有效可比同业（'+peersOnly[0].symbol+'），参照行仅作单股对照，样本有限':'中位数仅纳入有效观测值，缺失值显示为 —'});
 }
 
 function newsFreshness(rows){
@@ -808,7 +809,7 @@ const pageHandlers={
   const f=force?{force:true}:{};
   const [sentRes,macroRes]=await Promise.all([
    postJson('/analysis',{module:'sentiment',symbol,...f},token,90000).catch(()=>({error:'新闻情绪加载超时（首次运行正在后台下载 FinBERT 权重，可稍后点刷新）'})),
-   postJson('/analysis',{module:'macro',symbol,...f},token,35000).catch(()=>({error:'宏观数据加载超时，请点击刷新重试'}))
+   postJson('/analysis',{module:'macro',symbol,...f},token,45000).catch(()=>({error:'宏观数据加载超时，请点击刷新重试'}))
   ]);
   const sources=[],warnings=[];
   collectAnalysisSource(sources,warnings,sentRes);
@@ -858,7 +859,11 @@ const pageRenderers={
   const parts=[];
   if(Number.isFinite(lastClose))parts.push('最近收盘 '+money(lastClose)+(periodRet!==null?'（近区间 '+signedPct(periodRet,1)+'）':''));
   if(valGap!==null)parts.push('DCF 情景估值 '+money(valData.value)+'（'+signedPct(valGap,1)+'）');
-  if(peRel!==null)parts.push('市盈率较同业中位数'+(peRel<0?'折价 ':'溢价 ')+fmt(Math.abs(peRel),'%',1));
+  if(peRel!==null){
+   const peerCnt=(peersData?.rows?.length||1)-1;
+   const peerRef=peerCnt===1?('可比股 '+peersData.rows[1].symbol):'同业中位数';
+   parts.push('市盈率较'+peerRef+(peRel<0?'折价 ':'溢价 ')+fmt(Math.abs(peRel),'%',1));
+  }
 
   renderTakeaway({
    tone:valData&&(valData.residual/valData.value*100)>=70?'warn':(periodRet>0?'up':''),

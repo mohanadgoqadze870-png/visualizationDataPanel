@@ -272,7 +272,7 @@ class Market:
             ],
         )
 
-    def news(self):
+    def _finviz_news(self):
         packet = self.finviz()
         fetched_et = packet[1].fetched_at.astimezone(ZoneInfo("America/New_York")).date()
         current_date = None
@@ -319,6 +319,125 @@ class Market:
             if len(rows) >= 30:
                 break
         return result(packet, rows)
+
+    def stockanalysis_news(self):
+        packet = self.get(
+            "Stock Analysis",
+            f"https://stockanalysis.com/stocks/{self.symbol.lower()}/",
+            3600,
+            valid=lambda r: "<h3" in r.text,
+            note="公开页面备用新闻，可能延迟，仅供研究",
+            timeout=8.0,
+        )
+        now_et = packet[1].fetched_at.astimezone(ZoneInfo("America/New_York"))
+        rows = []
+        seen = set()
+        for h3 in html(packet).select("h3"):
+            a = h3.find("a", href=True)
+            if not a:
+                continue
+            title = a.get_text(" ", strip=True)
+            href = urljoin(packet[1].endpoint, a["href"])
+            if len(title) < 12 or title in seen or not href.startswith(("http://", "https://")):
+                continue
+            pub_time = None
+            outlet = None
+            box = h3.parent.parent if h3.parent and h3.parent.parent else h3.parent
+            if box is not None:
+                for node in box.select("div, span, time"):
+                    txt = node.get_text(" ", strip=True)
+                    if len(txt) > 70 or " - " not in txt:
+                        continue
+                    left, _, right = txt.partition(" - ")
+                    m_rel = re.match(
+                        r"^(\d+)\s+(minute|hour|day|week|month)s?\s+ago$",
+                        left.strip(),
+                        re.IGNORECASE,
+                    )
+                    if m_rel:
+                        qty = int(m_rel.group(1))
+                        unit = m_rel.group(2).lower()
+                        if unit == "minute":
+                            dt = now_et - timedelta(minutes=qty)
+                            pub_time = dt.strftime("%Y-%m-%d %H:%M ET")
+                        elif unit == "hour":
+                            dt = now_et - timedelta(hours=qty)
+                            pub_time = dt.strftime("%Y-%m-%d %H:%M ET")
+                        elif unit == "day":
+                            dt = now_et.date() - timedelta(days=qty)
+                            pub_time = f"{dt.isoformat()} ET"
+                        elif unit == "week":
+                            dt = now_et.date() - timedelta(days=qty * 7)
+                            pub_time = f"{dt.isoformat()} ET"
+                        elif unit == "month":
+                            dt = now_et.date() - timedelta(days=qty * 30)
+                            pub_time = f"{dt.isoformat()} ET"
+                        outlet = right.strip() or None
+                        break
+                    dt_abs = parse_trade_date(left.strip(), as_of=now_et.date())
+                    if dt_abs is not None:
+                        pub_time = f"{dt_abs.isoformat()} ET"
+                        outlet = right.strip() or None
+                        break
+            if pub_time is None and outlet is None:
+                continue
+            seen.add(title)
+            rows.append(
+                {
+                    "发布时间": pub_time,
+                    "媒体": outlet,
+                    "新闻标题": title,
+                    "原文": href,
+                }
+            )
+            if len(rows) >= 30:
+                break
+        return result(
+            packet,
+            rows,
+            "Finviz 新闻暂不可用或滞后，已切换 Stock Analysis 备用英文新闻",
+        )
+
+    @staticmethod
+    def _latest_news_date(df):
+        best = None
+        if "发布时间" not in df.columns:
+            return None
+        for val in df["发布时间"].dropna():
+            m = re.match(r"^(\d{4}-\d{2}-\d{2})", str(val).strip())
+            if m and (best is None or m.group(1) > best):
+                best = m.group(1)
+        return best
+
+    def news(self):
+        fv_res = None
+        try:
+            fv_res = self._finviz_news()
+        except Unavailable:
+            fv_res = None
+
+        if fv_res is None:
+            return self.stockanalysis_news()
+
+        fv_df, fv_meta = fv_res
+        fv_latest = self._latest_news_date(fv_df)
+        now_et_date = fv_meta.fetched_at.astimezone(ZoneInfo("America/New_York")).date()
+        is_stale_news = False
+        if fv_latest:
+            try:
+                fv_dt = datetime.strptime(fv_latest, "%Y-%m-%d").date()
+                is_stale_news = (now_et_date - fv_dt).days >= 7
+            except ValueError:
+                pass
+        if is_stale_news:
+            try:
+                sa_df, sa_meta = self.stockanalysis_news()
+                sa_latest = self._latest_news_date(sa_df)
+                if sa_latest and (not fv_latest or sa_latest > fv_latest):
+                    return sa_df, sa_meta
+            except Unavailable:
+                pass
+        return fv_df, fv_meta
 
     def insiders(self, days=90, as_of=None):
         packet = self.finviz()
