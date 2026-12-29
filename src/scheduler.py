@@ -204,18 +204,29 @@ def job_daily_report(cfg=None, cache=None, *, include_ai=True):
     cfg = cfg or load()
     cache = cache or _make_cache(cfg)
     res = generate_watchlist_report(cache, cfg, include_ai=include_ai)
+    all_failed = bool(res.symbols) and len(res.failed_symbols) == len(res.symbols)
+    if all_failed:
+        st = "error"
+    elif res.warnings or res.ai_status == "degraded" or res.failed_symbols:
+        st = "partial"
+    else:
+        st = "ok"
+    warn_suffix = f"，含 {len(res.warnings)} 项异常/降级" if res.warnings else ""
     summary = (
         f"已生成 {res.path.name}（{len(res.symbols)} 只标的，"
-        f"{len(res.sources)} 项来源标注，AI 状态：{res.ai_status}）"
+        f"{len(res.sources)} 项来源标注，AI 状态：{res.ai_status}{warn_suffix}）"
     )
-    st = "ok" if not res.warnings else "partial"
     return _record_run(
         cfg.root,
         "daily_report",
         st,
         summary,
         res.warnings,
-        extra={"report": res.path.name, "ai_status": res.ai_status},
+        extra={
+            "report": res.path.name,
+            "ai_status": res.ai_status,
+            "failed_symbols": list(res.failed_symbols),
+        },
     )
 
 

@@ -7,66 +7,8 @@ from src.providers.market import Market
 from src.storage.cache import Unavailable
 from . import valuation, peers, sentiment, macro, backtest, portfolio
 
-
-_LEGAL_STOPWORDS = {
-    "inc", "corp", "corporation", "ltd", "limited", "plc", "holdings", "holding",
-    "group", "company", "co", "trust", "etf", "fund", "class", "shares", "series",
-    "the", "and", "of", "for", "new", "global", "international", "technologies",
-    "technology", "systems", "solutions", "partners", "capital", "financial",
-    "bancorp", "bank", "energy", "motors", "pharmaceuticals", "biosciences",
-    "incorporated", "american", "united", "states", "usa", "adr", "spdr",
-    "ishares", "vanguard", "invesco", "vaneck", "select", "sector", "index",
-}
-
-_EXTRA_KEYWORDS = {
-    "SPY": ["s&p 500", "s&p500", "sp500", "spdr"],
-    "VOO": ["s&p 500", "s&p500", "vanguard"],
-    "QQQ": ["nasdaq 100", "nasdaq-100", "invesco qqq"],
-    "GLD": ["gold", "bullion"],
-    "TLT": ["treasury", "treasuries", "bond"],
-    "SOXX": ["semiconductor", "chip"],
-    "GOOGL": ["google", "alphabet"],
-    "GOOG": ["google", "alphabet"],
-    "META": ["meta", "facebook", "instagram", "whatsapp"],
-    "AMZN": ["amazon", "aws"],
-    "SPCX": ["spacex", "starlink", "space exploration"],
-    "BRK.B": ["berkshire", "buffett"],
-    "BRK.A": ["berkshire", "buffett"],
-    "MSTR": ["microstrategy", "strategy"],
-    "TSM": ["tsmc", "taiwan semiconductor"],
-}
-
-
-def _symbol_keywords(symbol: str) -> list[str]:
-    from src.providers.symbols import _KNOWN_MAP
-
-    kws = [symbol.lower()]
-    if "." in symbol:
-        kws.append(symbol.replace(".", "-").lower())
-    if symbol in _EXTRA_KEYWORDS:
-        kws.extend(_EXTRA_KEYWORDS[symbol])
-    info = _KNOWN_MAP.get(symbol)
-    if info:
-        _, en, aliases = info
-        for alias in aliases:
-            if alias.isascii() and len(alias) >= 3:
-                kws.append(alias.lower())
-        for tok in re.findall(r"[A-Za-z0-9&'-]+", en or ""):
-            tl = tok.lower().strip("'-")
-            if len(tl) >= 3 and tl not in _LEGAL_STOPWORDS:
-                kws.append(tl)
-    return list(dict.fromkeys(kws))
-
-
-def _headline_is_direct(title: str, keywords: list[str]) -> bool:
-    tl = (title or "").lower()
-    for kw in keywords:
-        if len(kw) <= 3:
-            if re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", tl):
-                return True
-        elif kw in tl:
-            return True
-    return False
+_symbol_keywords = sentiment.symbol_keywords
+_headline_is_direct = sentiment.headline_is_direct
 
 
 def ticker(value):

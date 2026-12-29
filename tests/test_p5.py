@@ -1036,3 +1036,213 @@ def test_round5_adr_filings_fmp_402_ai_401_usage_sec_chinese_and_form4_cache(tmp
     with c_sec.force_refresh(True):
         ed.form4(days=90, as_of=date(2026, 12, 29))
     assert index_fetches["n"] >= 2 and xml_fetches["n"] == 1
+
+
+def test_round6_halted_all_down_direct_sentiment_and_valuation_period(tmp_path, monkeypatch):
+    """Round 6: halted stock quarantined from mover/portfolio; all-down wording; direct sentiment; valuation period."""
+    from src.analysis import report
+    from src.storage.watchlist import save_watchlist
+
+    cfg = load(tmp_path)
+    save_watchlist(["NVDA", "MSFT", "SIVB"], tmp_path)
+    cache = Cache(tmp_path / "r6.sqlite3")
+    meta = SourceMeta(
+        source="Yahoo Finance",
+        fetched_at=datetime(2026, 12, 29, 2, 0, tzinfo=UTC),
+        endpoint="https://example.org/r6",
+        license_note="测试样例",
+        stale=False,
+    )
+    active_dates = pd.bdate_range("2026-11-16", "2026-12-28").strftime("%Y-%m-%d").tolist()
+    halted_dates = pd.bdate_range("2023-02-01", "2023-03-09").strftime("%Y-%m-%d").tolist()
+
+    def fake_prices(self):
+        if self.symbol == "SIVB":
+            vals = [260.0] * (len(halted_dates) - 1) + [106.04]
+            df = pd.DataFrame({"日期": halted_dates, "收盘": vals, "复权收盘": vals})
+            df.attrs["delisted_or_halted"] = True
+            return df, meta
+        # Both active stocks closed DOWN on the latest day -> must NOT say "领涨"
+        vals = [100.0 + i * 0.5 for i in range(len(active_dates) - 1)]
+        vals.append(vals[-1] * (0.9978 if self.symbol == "NVDA" else 0.985))
+        return pd.DataFrame({"日期": active_dates, "收盘": vals, "复权收盘": vals}), meta
+
+    def fake_stats(m):
+        return {
+            "symbol": m.symbol,
+            "basis": "TTM",
+            "as_of": "2026-12-28",
+            "pe": 28.0,
+            "forward": 24.0,
+            "ps": 10.0,
+            "roe": 30.0,
+            "margin": 32.0,
+            "change": 10.0,
+            "fcf": 4.0,
+            "eps": 5.0,
+        }, meta
+
+    def fake_news(self):
+        if self.symbol == "MSFT":
+            # 3 broad-market headlines + 1 direct MSFT headline -> direct must be prioritized first!
+            rows = [
+                {"新闻标题": "Tech stocks rally as chip demand climbs", "原文": "https://example.org/b1", "发布时间": "2026-12-28 14:00"},
+                {"新闻标题": "Wall Street futures edge higher today", "原文": "https://example.org/b2", "发布时间": "2026-12-28 13:00"},
+                {"新闻标题": "Nvidia expands datacenter roadmap", "原文": "https://example.org/b3", "发布时间": "2026-12-28 12:00"},
+                {"新闻标题": "Microsoft Azure AI bookings beat expectations", "原文": "https://example.org/d1", "发布时间": "2026-12-28 11:00"},
+            ]
+        else:
+            rows = [
+                {"新闻标题": "Market opens flat ahead of Fed minutes", "原文": "https://example.org/m1", "发布时间": "2026-12-28 10:00"},
+                {"新闻标题": "Bond yields rise slightly across curve", "原文": "https://example.org/m2", "发布时间": "2026-12-28 09:00"},
+                {"新闻标题": "Tech sector watches tariff headlines", "原文": "https://example.org/m3", "发布时间": "2026-12-28 08:00"},
+            ]
+        return pd.DataFrame(rows), meta
+
+    monkeypatch.setattr("src.providers.market.Market.prices", fake_prices)
+    monkeypatch.setattr("src.analysis.peers.statistics", fake_stats)
+    monkeypatch.setattr("src.providers.market.Market.news", fake_news)
+    monkeypatch.setattr("src.analysis.sentiment.classify", lambda titles: [("正面", 0.95) for _ in titles])
+    monkeypatch.setattr(
+        "src.providers.market.Market.insiders",
+        lambda self, **kw: (pd.DataFrame(columns=["日期", "姓名", "交易", "股数", "每股美元", "身份"]), meta),
+    )
+    monkeypatch.setattr("src.providers.market.Market.holders", lambda self: (_ for _ in ()).throw(Unavailable("no 13f")))
+    monkeypatch.setattr("src.analysis.macro.series_data", lambda m, k: (_ for _ in ()).throw(Unavailable("no macro")))
+
+    # Simulated morning catch-up on Tue Dec 29 01:00 UTC (Mon Dec 28 20:00 ET, after close)
+    res = report.generate_watchlist_report(
+        cache, cfg, include_ai=False, now=datetime(2026, 12, 29, 1, 0, tzinfo=UTC)
+    )
+    # Filename anchored to content trade date 2026-12-28, NOT UTC generation day 2026-12-29!
+    assert res.path.name == "2026-12-28_watchlist.md"
+    assert res.date == "2026-12-28"
+    # Halted SIVB quarantined out of mover radar & marked 已停更 in SourceMeta
+    assert "停更/退市警示（SIVB）" in res.markdown
+    assert "| SIVB 日线 | Yahoo Finance |" in res.markdown and "| 已停更 |" in res.markdown
+    # All-down wording: no "领涨" when best return is negative
+    assert "全线承压（无上涨标的），相对抗跌 `NVDA`" in res.markdown
+    assert "领涨 `NVDA`" not in res.markdown
+    # Direct headline prioritized first for MSFT and 0-direct NVDA must NOT trigger stock sentiment alert
+    assert "舆情倾向明显（NVDA）" not in res.markdown
+    msft_sec = res.markdown.split("### MSFT")[1].split("### SIVB")[0]
+    first_bullet = [ln for ln in msft_sec.splitlines() if ln.startswith("- `")][0]
+    assert "`直接相关`" in first_bullet and "Microsoft Azure AI" in first_bullet
+    # Valuation data period annotated
+    assert "TTM·2026-12-28" in res.markdown and "估值与盈利（TTM · 截至 2026-12-28）" in res.markdown
+
+    # Second run on same trade day must NOT overwrite first report -> creates _v2.md
+    res2 = report.generate_watchlist_report(
+        cache, cfg, include_ai=False, now=datetime(2026, 12, 29, 2, 0, tzinfo=UTC)
+    )
+    assert res2.path.name == "2026-12-28_watchlist_v2.md"
+    assert res.path.is_file() and res2.path.is_file()
+    listed = report.list_reports(tmp_path)
+    assert [x["name"] for x in listed[:2]] == ["2026-12-28_watchlist_v2.md", "2026-12-28_watchlist.md"]
+    assert "NVDA" in report.read_report("2026-12-28_watchlist_v2.md", tmp_path)
+
+
+def test_round6_intraday_bar_excluded_and_job_status_and_truncation_and_retention(tmp_path, monkeypatch):
+    """Round 6: intraday unclosed bar dropped, job_daily_report partial/error on symbol/AI failures, AI truncation disclosed, old reports pruned."""
+    from datetime import date
+
+    from src.analysis import llm_summary, report
+    from src.config import save_credentials
+    from src.scheduler import job_daily_report
+    from src.storage.watchlist import save_watchlist
+
+    cfg = load(tmp_path)
+    save_watchlist(["NVDA", "BADX"], tmp_path)
+    save_credentials({"OLLAMA_API_KEY": "dummy_key"}, root=tmp_path)
+    cfg = load(tmp_path)
+    cache = Cache(tmp_path / "r6b.sqlite3")
+    meta = SourceMeta(
+        source="Yahoo Finance",
+        fetched_at=datetime(2026, 12, 29, 16, 0, tzinfo=UTC),
+        endpoint="https://example.org/r6b",
+        license_note="测试样例",
+        stale=False,
+    )
+    # Include Tue 2026-12-29 intraday unclosed bar at 999.0!
+    dates = pd.bdate_range("2026-12-01", "2026-12-29").strftime("%Y-%m-%d").tolist()
+
+    def fake_prices(self):
+        if self.symbol == "BADX":
+            raise Unavailable("无法获取行情")
+        vals = [100.0 + i for i in range(len(dates) - 1)] + [999.0]
+        return pd.DataFrame({"日期": dates, "收盘": vals, "复权收盘": vals}), meta
+
+    monkeypatch.setattr("src.providers.market.Market.prices", fake_prices)
+    monkeypatch.setattr(
+        "src.analysis.peers.statistics",
+        lambda m: ({"symbol": m.symbol, "basis": "TTM", "as_of": "2026-12-28", "pe": 25.0, "forward": 20.0, "ps": 8.0, "roe": 20.0, "margin": 20.0, "change": 5.0, "fcf": 3.0, "eps": 4.0}, meta),
+    )
+    monkeypatch.setattr(
+        "src.providers.market.Market.news",
+        lambda self: (pd.DataFrame({"新闻标题": ["NVIDIA reports record growth"], "原文": ["https://example.org/n"]}), meta),
+    )
+    monkeypatch.setattr("src.analysis.sentiment.classify", lambda titles: [("正面", 0.9) for _ in titles])
+    monkeypatch.setattr(
+        "src.providers.market.Market.insiders",
+        lambda self, **kw: (pd.DataFrame(columns=["日期", "姓名", "交易", "股数", "每股美元", "身份"]), meta),
+    )
+    monkeypatch.setattr("src.providers.market.Market.holders", lambda self: (_ for _ in ()).throw(Unavailable("no 13f")))
+    monkeypatch.setattr("src.analysis.macro.series_data", lambda m, k: (_ for _ in ()).throw(Unavailable("no macro")))
+
+    # Tue Dec 29 at 11:00 ET (16:00 UTC) -> mid-session! Unclosed 2026-12-29 bar (999.0) MUST be excluded!
+    res = report.generate_watchlist_report(
+        cache,
+        cfg,
+        include_ai=True,
+        ai_transport=httpx.MockTransport(lambda req: httpx.Response(503)),
+        now=datetime(2026, 12, 29, 16, 0, tzinfo=UTC),
+    )
+    assert res.date == "2026-12-28"
+    assert "$999.00" not in res.markdown
+    assert any("未收盘 bar" in w for w in res.warnings)
+    assert "BADX" in res.failed_symbols
+    assert any("BADX 行情缺失" in w for w in res.warnings)
+    assert any("AI 摘要降级" in w for w in res.warnings)
+
+    # AI context truncation disclosure (before monkeypatching summarize)
+    long_doc = (
+        "# 美股自选股投研晨报\n\n### NVDA · 最新\n"
+        + ("A" * 1800)
+        + "\n### MSFT · 最新\n"
+        + ("B" * 1800)
+        + "\n## 六、数据来源与时效标注（SourceMeta）\n| a | b |\n"
+    )
+    tr = llm_summary.summarize(
+        long_doc,
+        cfg,
+        limit=2600,
+        transport=httpx.MockTransport(
+            lambda req: httpx.Response(200, json={"choices": [{"message": {"content": "核心观察：仅覆盖未截断部分"}}]})
+        ),
+    )
+    assert tr.truncated is True and "MSFT" in tr.omitted_sections
+    sec_md = llm_summary.format_ai_section(tr)
+    assert "上下文截断提示" in sec_md and "MSFT" in sec_md
+
+    # job_daily_report must report partial (not ok!) when a symbol or AI fails
+    monkeypatch.setattr(
+        "src.analysis.llm_summary.summarize",
+        lambda md, c, **kw: llm_summary.SummaryResult(text=None, model=c.model, status="degraded", reason="HTTP 503"),
+    )
+    entry = job_daily_report(cfg, cache, include_ai=True)
+    assert entry["status"] == "partial"
+
+    # job_daily_report must report error when ALL symbols fail prices
+    save_watchlist(["BADX"], tmp_path)
+    entry_err = job_daily_report(cfg, cache, include_ai=False)
+    assert entry_err["status"] == "error"
+
+    # Old report retention pruning (keeps >= keep_min newest, deletes files older than keep_days)
+    rep_dir = tmp_path / "reports"
+    rep_dir.mkdir(exist_ok=True)
+    for d in ("2026-01-01", "2026-02-01", "2026-12-20", "2026-12-27"):
+        (rep_dir / f"{d}_watchlist.md").write_text("# old", encoding="utf8")
+    removed = report.prune_old_reports(tmp_path, keep_days=90, keep_min=2, as_of=date(2026, 12, 29))
+    assert "2026-01-01_watchlist.md" in removed and "2026-02-01_watchlist.md" in removed
+    assert (rep_dir / "2026-12-27_watchlist.md").is_file()
+

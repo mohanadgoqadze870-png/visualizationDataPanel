@@ -2365,6 +2365,10 @@ function renderAutomation(snap){
   head.append(el('strong',j.name),el('span',j.schedule,'tag'),el('span',tagTxt,tagCls));
   const last=j.last_run?'最近：'+new Date(j.last_run).toLocaleString('zh-CN',{hour12:false})+' · ':'';
   main.append(head,el('span',last+j.summary,'auto-job-sub'));
+  if(Array.isArray(j.warnings)&&j.warnings.length){
+   const preview=j.warnings.slice(0,2).join('；')+(j.warnings.length>2?'（共 '+j.warnings.length+' 项）':'');
+   main.append(el('span','⚠ '+preview,'auto-job-sub'));
+  }
   const runBtn=el('button','立即执行','ghost-btn');
   runBtn.type='button';
   runBtn.onclick=()=>triggerJob(j.id,runBtn);
@@ -2451,8 +2455,9 @@ async function triggerJob(jobId,btn){
   renderAutomation(r.snapshot);
   $('#autoMsg').textContent=r.entry.summary;
   if(r.entry.report){
-   const first=$('#autoReports button');
-   if(first)openReport(r.entry.report,first);
+   const btns=[...$('#autoReports').querySelectorAll('button')];
+   const target=btns.find(b=>b.textContent===r.entry.report)||btns[0];
+   if(target)openReport(r.entry.report,target);
   }
  }catch{
   $('#autoMsg').textContent='执行失败，请确认已重启本地服务加载 P4 路由。';
