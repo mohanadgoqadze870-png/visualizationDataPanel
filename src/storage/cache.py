@@ -221,7 +221,11 @@ class Cache:
                         )
                     if r.status_code in (401, 403):
                         raise Unavailable(
-                            f"HTTP {r.status_code}，请检查 API 密钥或访问权限"
+                            f"HTTP {r.status_code}，{key or 'API'} 密钥无效或无访问权限，请检查密钥"
+                        )
+                    if r.status_code == 400 and key:
+                        raise Unavailable(
+                            f"HTTP 400，{key} 无效或格式错误，请检查密钥"
                         )
                     if r.status_code != 200:
                         raise Unavailable(f"HTTP {r.status_code}，数据源暂不可用")

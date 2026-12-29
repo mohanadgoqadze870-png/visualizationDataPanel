@@ -845,3 +845,100 @@ def test_us_market_holidays_and_stale_financials_and_forecast_meta(tmp_path):
     df_fc, _ = Market(cfg, cache, "BIDU").forecasts()
     assert df_fc.attrs["currency"] == "CNY" and df_fc.attrs["analysts"] == 31
     assert "CNY" in df_fc.attrs["warning"] and "31 位分析师" in df_fc.attrs["warning"]
+
+
+def test_round4_relevance_preferred_dwac_fake_key_split_guard_and_model_bytes(tmp_path, monkeypatch):
+    from src.analysis.sentiment import model_status
+    from src.config import save_credentials
+
+    # 1. Model status reports real non-zero on-disk byte counts when ready
+    mdir = tmp_path / "finbert"
+    mdir.mkdir()
+    for name in ("config.json", "tokenizer.json", "model.onnx"):
+        (mdir / name).write_bytes(b"x" * 100)
+    st = model_status(mdir)
+    assert st["state"] == "ready" and st["downloaded"] == 300 and st["total"] == 300
+
+    # 2. Index / futures ticker gives helpful ETF hint
+    cfg = load(tmp_path)
+    cache = Cache(tmp_path / "r4.sqlite3")
+    for sym in ("^GSPC", "GC=F"):
+        with pytest.raises(Unavailable, match="暂不支持指数或期货"):
+            analyze(cache, cfg, {"module": "backtest", "symbol": sym})
+
+    # 3. Sentiment headline direct-relevance tagging & low-relevance warning
+    meta = SourceMeta("Finviz", datetime(2026, 12, 29, tzinfo=UTC), "https://finviz.com", "test", False)
+    fake_news_df = pd.DataFrame(
+        [
+            {"发布时间": "2026-12-28 10:00 ET", "媒体": "WSJ", "新闻标题": "Microsoft cloud revenue rises strongly", "原文": "https://example.org/1"},
+            {"发布时间": "2026-12-28 09:00 ET", "媒体": "WSJ", "新闻标题": "Nvidia AI chips surge on data center demand", "原文": "https://example.org/2"},
+            {"发布时间": "2026-12-28 08:00 ET", "媒体": "WSJ", "新闻标题": "Apple launches new iPhone model", "原文": "https://example.org/3"},
+            {"发布时间": "2026-12-28 07:00 ET", "媒体": "WSJ", "新闻标题": "Marvell expands semiconductor portfolio", "原文": "https://example.org/4"},
+            {"发布时间": "2026-12-28 06:00 ET", "媒体": "WSJ", "新闻标题": "Amazon AWS announces new region", "原文": "https://example.org/5"},
+        ]
+    )
+    monkeypatch.setattr("src.providers.market.Market.news", lambda self: (fake_news_df, meta))
+    s_res = analyze(cache, cfg, {"module": "sentiment", "symbol": "MSFT"})
+    assert s_res["data"]["directCount"] == 1
+    assert s_res["data"]["rows"][0]["direct"] is True and s_res["data"]["rows"][1]["direct"] is False
+    assert any("1/5" in w for w in s_res["warnings"])
+
+    # 4. Preferred stock (BAC-PL) financials returns clear preferred-stock message
+    cache_pref = Cache(tmp_path / "pref.sqlite3", httpx.MockTransport(lambda req: httpx.Response(404)))
+    with pytest.raises(Unavailable, match="为优先股.*正股 BAC"):
+        Market(cfg, cache_pref, "BAC-PL").financials()
+
+    # 5. DWAC redirected to DJT triggers explicit identity_changed warning
+    djt_html = """<html><head><link rel="canonical" href="https://stockanalysis.com/stocks/djt/history/"></head>
+    <table><tr><th>Date</th><th>Open</th><th>High</th><th>Low</th><th>Close</th><th>Adj. Close</th><th>Change</th><th>Volume</th></tr>
+    <tr><td>Dec 28, 2026</td><td>1.80</td><td>1.90</td><td>1.75</td><td>1.88</td><td>1.88</td><td>+2.0%</td><td>25,200,000</td></tr></table></html>"""
+
+    def dwac_handler(req):
+        u = str(req.url)
+        if "query1.finance.yahoo.com" in u:
+            return httpx.Response(429)
+        if "/stocks/dwac/history/" in u:
+            return httpx.Response(301, headers={"Location": "/stocks/djt/history/"})
+        return httpx.Response(200, text=djt_html)
+
+    cache_dwac = Cache(tmp_path / "dwac.sqlite3", httpx.MockTransport(dwac_handler))
+    df_dwac, _ = Market(cfg, cache_dwac, "DWAC").prices()
+    assert df_dwac.attrs.get("identity_changed") is True and df_dwac.attrs.get("resolved_symbol") == "DJT"
+    assert "身份变更" in df_dwac.attrs["warning"]
+
+    # 6. Fake FRED_API_KEY surfaces explicit invalid-key message (HTTP 400 from FRED API)
+    save_credentials({"FRED_API_KEY": "bad_fake_key_12345"}, root=tmp_path)
+    cfg_fred = load(tmp_path)
+    cache_fred = Cache(tmp_path / "fk.sqlite3", httpx.MockTransport(lambda req: httpx.Response(400, json={"error_code": 400})))
+    with pytest.raises(Unavailable, match="FRED_API_KEY 无效或格式错误"):
+        analyze(cache_fred, cfg_fred, {"module": "macro", "symbol": "NVDA"})
+
+    # 7. Parquet split guard discards inconsistent pre-split cached adjclose instead of splicing a jump
+    pdir = tmp_path / "data/parquet"
+    pdir.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(
+        {
+            "日期": ["2026-12-24", "2026-12-23"],
+            "收盘": [1000.0, 990.0],
+            "复权收盘": [1000.0, 990.0],  # pre-10:1-split old values
+            "成交量": [100, 100],
+            "开盘": [1000.0, 990.0],
+            "最高": [1010.0, 995.0],
+            "最低": [995.0, 985.0],
+        }
+    ).to_parquet(pdir / "SPLIT.parquet", index=False)
+    split_html = """<html><table>
+    <tr><th>Date</th><th>Open</th><th>High</th><th>Low</th><th>Close</th><th>Adj. Close</th><th>Change</th><th>Volume</th></tr>
+    <tr><td>Dec 28, 2026</td><td>101.0</td><td>102.0</td><td>100.0</td><td>101.5</td><td>101.5</td><td>+1.5%</td><td>1,000</td></tr>
+    <tr><td>Dec 24, 2026</td><td>100.0</td><td>101.0</td><td>99.5</td><td>100.0</td><td>100.0</td><td>+0.5%</td><td>1,000</td></tr>
+    </table></html>"""
+
+    def split_handler(req):
+        if "query1.finance.yahoo.com" in str(req.url):
+            return httpx.Response(429)
+        return httpx.Response(200, text=split_html)
+
+    cache_sp = Cache(tmp_path / "sp.sqlite3", httpx.MockTransport(split_handler))
+    df_sp, _ = Market(cfg, cache_sp, "SPLIT").prices()
+    # Pre-split 2026-12-23 (990.0) must be discarded rather than spliced with post-split 100.0
+    assert len(df_sp) == 2 and "2026-12-23" not in set(df_sp["日期"])

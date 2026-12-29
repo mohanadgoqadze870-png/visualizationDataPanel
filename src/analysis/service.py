@@ -8,7 +8,74 @@ from src.storage.cache import Unavailable
 from . import valuation, peers, sentiment, macro, backtest, portfolio
 
 
+_LEGAL_STOPWORDS = {
+    "inc", "corp", "corporation", "ltd", "limited", "plc", "holdings", "holding",
+    "group", "company", "co", "trust", "etf", "fund", "class", "shares", "series",
+    "the", "and", "of", "for", "new", "global", "international", "technologies",
+    "technology", "systems", "solutions", "partners", "capital", "financial",
+    "bancorp", "bank", "energy", "motors", "pharmaceuticals", "biosciences",
+    "incorporated", "american", "united", "states", "usa", "adr", "spdr",
+    "ishares", "vanguard", "invesco", "vaneck", "select", "sector", "index",
+}
+
+_EXTRA_KEYWORDS = {
+    "SPY": ["s&p 500", "s&p500", "sp500", "spdr"],
+    "VOO": ["s&p 500", "s&p500", "vanguard"],
+    "QQQ": ["nasdaq 100", "nasdaq-100", "invesco qqq"],
+    "GLD": ["gold", "bullion"],
+    "TLT": ["treasury", "treasuries", "bond"],
+    "SOXX": ["semiconductor", "chip"],
+    "GOOGL": ["google", "alphabet"],
+    "GOOG": ["google", "alphabet"],
+    "META": ["meta", "facebook", "instagram", "whatsapp"],
+    "AMZN": ["amazon", "aws"],
+    "SPCX": ["spacex", "starlink", "space exploration"],
+    "BRK.B": ["berkshire", "buffett"],
+    "BRK.A": ["berkshire", "buffett"],
+    "MSTR": ["microstrategy", "strategy"],
+    "TSM": ["tsmc", "taiwan semiconductor"],
+}
+
+
+def _symbol_keywords(symbol: str) -> list[str]:
+    from src.providers.symbols import _KNOWN_MAP
+
+    kws = [symbol.lower()]
+    if "." in symbol:
+        kws.append(symbol.replace(".", "-").lower())
+    if symbol in _EXTRA_KEYWORDS:
+        kws.extend(_EXTRA_KEYWORDS[symbol])
+    info = _KNOWN_MAP.get(symbol)
+    if info:
+        _, en, aliases = info
+        for alias in aliases:
+            if alias.isascii() and len(alias) >= 3:
+                kws.append(alias.lower())
+        for tok in re.findall(r"[A-Za-z0-9&'-]+", en or ""):
+            tl = tok.lower().strip("'-")
+            if len(tl) >= 3 and tl not in _LEGAL_STOPWORDS:
+                kws.append(tl)
+    return list(dict.fromkeys(kws))
+
+
+def _headline_is_direct(title: str, keywords: list[str]) -> bool:
+    tl = (title or "").lower()
+    for kw in keywords:
+        if len(kw) <= 3:
+            if re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", tl):
+                return True
+        elif kw in tl:
+            return True
+    return False
+
+
 def ticker(value):
+    if isinstance(value, str):
+        s = value.strip()
+        if s.startswith("^") or s.endswith("=F") or "=" in s:
+            raise Unavailable(
+                "暂不支持指数或期货代码（如 ^GSPC、GC=F）；请改用对应美股 ETF（如 SPY、QQQ、GLD）"
+            )
     if not isinstance(value, str) or not re.fullmatch(r"[A-Z][A-Z0-9.-]{0,9}", value):
         raise Unavailable("股票代码格式不正确")
     return value
@@ -107,13 +174,34 @@ def analyze(cache, cfg, params):
             zh_map = json.loads(zh_path.read_text()) if zh_path.exists() else {}
         except Exception:
             zh_map = {}
+        kws = _symbol_keywords(symbol)
         for row, (label, confidence) in zip(rows, tags, strict=True):
-            row.update(label=label, confidence=confidence * 100)
+            row.update(
+                label=label,
+                confidence=confidence * 100,
+                direct=_headline_is_direct(row["新闻标题"], kws),
+            )
             if zh_map.get(row["新闻标题"]):
                 row["zh"] = zh_map[row["新闻标题"]]
+        direct_rows = [r for r in rows if r["direct"]]
+        direct_counts = {
+            lbl: sum(r["label"] == lbl for r in direct_rows) for lbl in sentiment.LABELS
+        }
+        direct_net = (
+            round((direct_counts["正面"] - direct_counts["负面"]) / len(direct_rows) * 100, 2)
+            if direct_rows
+            else None
+        )
+        if rows and len(direct_rows) / len(rows) < 0.4:
+            warnings.append(
+                f"直接提及 {symbol} 的标题仅 {len(direct_rows)}/{len(rows)} 条，其余多为行业/泛板块关联新闻，总净情绪易受大盘舆情稀释"
+            )
         result = dict(
             rows=rows,
             counts={lbl: sum(x[0] == lbl for x in tags) for lbl in sentiment.LABELS},
+            directCount=len(direct_rows),
+            directCounts=direct_counts,
+            directNet=direct_net,
         )
     elif module == "macro":
         series = []
@@ -122,10 +210,14 @@ def analyze(cache, cfg, params):
                 data, meta = macro.series_data(market, key)
                 add(meta, key)
                 series.append(data)
-            except (Unavailable, KeyError, ValueError, IndexError):
+            except Unavailable as exc:
+                if "密钥" in str(exc) or "FRED_API_KEY" in str(exc):
+                    raise
+                warnings.append(key + " 暂不可用")
+            except (KeyError, ValueError, IndexError):
                 warnings.append(key + " 暂不可用")
         if not series:
-            raise Unavailable("未能读取 FRED 公开数据，请稍后重试")
+            raise Unavailable("未能读取 FRED 数据，请稍后重试")
         result = dict(series=series)
     elif module == "backtest":
         pair = params.get("window", "5/15")

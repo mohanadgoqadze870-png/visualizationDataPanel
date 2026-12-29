@@ -156,10 +156,21 @@ class Market:
             if not reason or "HTTP 404" in reason
             else (" · " + reason)
         )
+        resolved_sym = self._detect_redirect_symbol(packet)
+        extra = {}
+        warn_parts = []
+        if resolved_sym:
+            extra["identity_changed"] = True
+            extra["resolved_symbol"] = resolved_sym
+            warn_parts.append(
+                f"⚠ 标的身份变更提示：输入代码 {self.symbol} 已被数据源重定向至 {resolved_sym}（可能已更名、合并或代码复用），以下数据对应 {resolved_sym}，请核实身份"
+            )
+        warn_parts.append("Yahoo 暂不可用，使用备用日线" + clean_reason)
         return result(
             packet,
             rows,
-            "Yahoo 暂不可用，使用备用日线" + clean_reason,
+            " · ".join(warn_parts),
+            extra_attrs=extra,
         )
 
     def prices(self):
@@ -202,26 +213,43 @@ class Market:
                 if "日期" in old.columns and not old.empty:
                     attrs = dict(df.attrs)
                     common_cols = [c for c in df.columns if c in old.columns]
-                    combined = pd.concat([df[common_cols], old[common_cols]], ignore_index=True)
-                    combined = combined.drop_duplicates(subset=["日期"], keep="first")
-                    combined = combined.sort_values("日期", ascending=False).reset_index(drop=True)
-                    combined.attrs.update(attrs)
-                    merged = combined
+                    # Guard against split/dividend retroactive adjclose jumps on overlapping dates
+                    adj_consistent = True
+                    if "复权收盘" in common_cols:
+                        overlap = df[["日期", "复权收盘"]].merge(
+                            old[["日期", "复权收盘"]], on="日期", suffixes=("_new", "_old")
+                        ).dropna()
+                        if not overlap.empty:
+                            ratio = (
+                                (overlap["复权收盘_new"] - overlap["复权收盘_old"]).abs()
+                                / overlap["复权收盘_new"].abs().clip(lower=1e-9)
+                            )
+                            if (ratio > 0.005).any():
+                                adj_consistent = False
+                    if adj_consistent:
+                        combined = pd.concat(
+                            [df[common_cols], old[common_cols]], ignore_index=True
+                        )
+                        combined = combined.drop_duplicates(subset=["日期"], keep="first")
+                        combined = combined.sort_values("日期", ascending=False).head(260).reset_index(drop=True)
+                        combined.attrs.update(attrs)
+                        merged = combined
             except Exception:
                 merged = df
         tmp = folder / str(uuid4())
         merged.to_parquet(tmp, index=False)
         tmp.replace(target)
 
-        # Flag delisted / long-halted tickers (latest close >= 14 days old) and OTC redirects
+        # Flag delisted / long-halted tickers (>=14 days) or mild illiquid lag (behind last US close)
         notes = []
-        if "/quote/otc/" in (meta.endpoint or ""):
+        if "/quote/otc/" in (meta.endpoint or "") and not merged.attrs.get("identity_changed"):
             notes.append("该代码已跳转至场外 OTC 报价，原美股可能已退市或更名")
         if "日期" in merged.columns and not merged.empty:
             last_str = str(merged["日期"].max())
             last_dt = parse_trade_date(last_str)
             if last_dt is not None:
-                lag_days = max(0, (datetime.now(UTC).date() - last_dt).days)
+                today_utc = datetime.now(UTC).date()
+                lag_days = max(0, (today_utc - last_dt).days)
                 if lag_days >= 14:
                     merged.attrs["delisted_or_halted"] = True
                     merged.attrs["price_lag_days"] = lag_days
@@ -229,11 +257,47 @@ class Market:
                     notes.append(
                         f"⚠ 最新行情停留在 {last_str}（已停更 {lag_days} 天，疑似已退市、更名或长期停牌，切勿当作现价）"
                     )
+                else:
+                    try:
+                        from src.scheduler import last_post_close_slot
+
+                        expected_close = last_post_close_slot().astimezone(
+                            ZoneInfo("America/New_York")
+                        ).date()
+                        if last_dt < expected_close:
+                            merged.attrs["price_lag_days"] = (expected_close - last_dt).days
+                            notes.append(
+                                f"最新收盘停留在 {last_str}（落后最近美股交易日 {expected_close.isoformat()}，可能为低流动性/无成交日）"
+                            )
+                    except Exception:
+                        pass
         if notes:
             merged.attrs["warning"] = " · ".join(
                 filter(None, [*notes, merged.attrs.get("warning")])
             )
         return merged, meta
+
+    def _preferred_base(self):
+        m = re.match(r"^([A-Z]{1,5})(?:-P[A-Z]|\.PR\.[A-Z])$", self.symbol)
+        return m.group(1) if m else None
+
+    def _detect_redirect_symbol(self, packet):
+        """Return uppercase ticker if Stock Analysis canonical/redirected URL resolves to another ticker."""
+        urls = [packet[1].endpoint or ""]
+        try:
+            canon = html(packet).select_one('link[rel="canonical"][href]')
+            if canon:
+                urls.append(canon["href"])
+        except Exception:
+            pass
+        norm_self = self.symbol.replace("-", ".").upper()
+        for u in urls:
+            m = re.search(r"/(?:stocks|etf|quote/[^/]+)/([^/]+)/", u, re.IGNORECASE)
+            if m:
+                resolved = m.group(1).upper()
+                if resolved.replace("-", ".") != norm_self:
+                    return resolved
+        return None
 
     def _is_etf(self):
         try:
@@ -250,15 +314,21 @@ class Market:
             return False
 
     def financials(self):
+        pref_base = self._preferred_base()
         for attempt in range(2):
             try:
                 with self.cache.force_refresh(attempt > 0):
                     packet = self.stock("financials")
             except Unavailable as exc:
-                if "HTTP 404" in str(exc) and self._is_etf():
-                    raise Unavailable(
-                        f"{self.symbol} 为 ETF 基金，无传统上市公司年度财报（可查看行情、回测与组合风险）"
-                    ) from None
+                if "HTTP 404" in str(exc):
+                    if pref_base:
+                        raise Unavailable(
+                            f"{self.symbol} 为优先股，无独立上市公司年度财报（请查阅正股 {pref_base}）"
+                        ) from None
+                    if self._is_etf():
+                        raise Unavailable(
+                            f"{self.symbol} 为 ETF 基金，无传统上市公司年度财报（可查看行情、回测与组合风险）"
+                        ) from None
                 raise
             soup = html(packet)
             page_txt = soup.get_text(" ", strip=True)
@@ -334,13 +404,19 @@ class Market:
         )
 
     def forecasts(self):
+        pref_base = self._preferred_base()
         try:
             packet = self.stock("forecast")
         except Unavailable as exc:
-            if "HTTP 404" in str(exc) and self._is_etf():
-                raise Unavailable(
-                    f"{self.symbol} 为 ETF 基金，无卖方分析师盈利预期（可查看行情、回测与组合风险）"
-                ) from None
+            if "HTTP 404" in str(exc):
+                if pref_base:
+                    raise Unavailable(
+                        f"{self.symbol} 为优先股，无卖方分析师盈利预期（请查阅正股 {pref_base}）"
+                    ) from None
+                if self._is_etf():
+                    raise Unavailable(
+                        f"{self.symbol} 为 ETF 基金，无卖方分析师盈利预期（可查看行情、回测与组合风险）"
+                    ) from None
             raise
         soup = html(packet)
         page_txt = soup.get_text(" ", strip=True)
@@ -563,7 +639,15 @@ class Market:
             fv_res = None
 
         if fv_res is None:
-            return self.stockanalysis_news()
+            try:
+                return self.stockanalysis_news()
+            except Unavailable as exc:
+                pref_base = self._preferred_base()
+                if pref_base and "HTTP 404" in str(exc):
+                    raise Unavailable(
+                        f"{self.symbol} 为优先股，无独立新闻流（请查阅正股 {pref_base}）"
+                    ) from None
+                raise
 
         fv_df, fv_meta = fv_res
         fv_latest = self._latest_news_date(fv_df)

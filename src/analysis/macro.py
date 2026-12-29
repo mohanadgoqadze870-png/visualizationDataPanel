@@ -56,26 +56,29 @@ def _series_from_fred_api(market, key):
 
 
 def series_data(market, key):
-    try:
-        packet = market.get(
-            "FRED",
-            "https://fred.stlouisfed.org/graph/fredgraph.csv",
-            21600,
-            params={"id": key},
-            valid=lambda r: r.content.startswith(("observation_date," + key).encode()),
-            note="FRED 公开序列，按原序列许可使用",
-            timeout=6.0,
-        )
-        table = pd.read_csv(io.BytesIO(packet[0]), index_col=0, parse_dates=True)
-        values = transform(key, table[key])
-        return dict(
-            key=key,
-            title=LABELS[key][0],
-            unit=LABELS[key][1],
-            dates=values.index.strftime("%Y-%m").tolist(),
-            values=values.round(4).tolist(),
-        ), packet[1]
-    except Unavailable:
-        if getattr(market, "cfg", None) and market.cfg.credentials.get("FRED_API_KEY"):
+    has_key = bool(getattr(market, "cfg", None) and market.cfg.credentials.get("FRED_API_KEY"))
+    if has_key:
+        try:
             return _series_from_fred_api(market, key)
-        raise
+        except Unavailable as exc:
+            # Surface explicit invalid-key errors instead of silently hiding them behind CSV
+            if "FRED_API_KEY" in str(exc) or "密钥" in str(exc):
+                raise
+    packet = market.get(
+        "FRED",
+        "https://fred.stlouisfed.org/graph/fredgraph.csv",
+        21600,
+        params={"id": key},
+        valid=lambda r: r.content.startswith(("observation_date," + key).encode()),
+        note="FRED 公开序列，按原序列许可使用",
+        timeout=6.0,
+    )
+    table = pd.read_csv(io.BytesIO(packet[0]), index_col=0, parse_dates=True)
+    values = transform(key, table[key])
+    return dict(
+        key=key,
+        title=LABELS[key][0],
+        unit=LABELS[key][1],
+        dates=values.index.strftime("%Y-%m").tolist(),
+        values=values.round(4).tolist(),
+    ), packet[1]

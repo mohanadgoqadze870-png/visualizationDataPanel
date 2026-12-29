@@ -61,6 +61,10 @@ def translate(df):
 
 
 def query(cache, cfg, symbol, field):
+    if isinstance(symbol, str) and (symbol.startswith("^") or "=" in symbol):
+        raise Unavailable(
+            "暂不支持指数或期货代码（如 ^GSPC、GC=F）；请改用对应美股 ETF（如 SPY、QQQ、GLD）"
+        )
     if not isinstance(symbol, str) or not re.fullmatch(r"[A-Z][A-Z0-9.-]{0,9}", symbol):
         raise Unavailable("股票代码格式不正确")
     provider = Edgar(cfg, cache, symbol)
@@ -263,7 +267,11 @@ class Handler(BaseHTTPRequestHandler):
             msg = str(e)
             if "请先填写" in msg:
                 self.reply({"error": msg, "code": "missing_key"}, 400)
-            elif "ETF 基金" in msg:
+            elif "密钥无效" in msg or "无效或格式错误" in msg:
+                self.reply({"error": msg, "code": "invalid_key"}, 400)
+            elif "暂不支持指数或期货" in msg:
+                self.reply({"error": msg, "code": "unsupported_instrument"}, 400)
+            elif "ETF 基金" in msg or "为优先股" in msg:
                 self.reply({"error": msg, "code": "not_applicable"}, 400)
             elif "HTTP 404" in msg or "未找到该股票代码" in msg:
                 self.reply({"error": msg, "code": "not_found"}, 404)

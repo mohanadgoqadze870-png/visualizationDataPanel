@@ -592,15 +592,20 @@ function renderSentimentSection(sec,d,err){
  const net=(pos-neg)/n*100;
  const hasZh=d.rows.some(r=>r.zh);
  const fresh=newsFreshness(d.rows);
+ const hasDirect=Number.isFinite(d.directCount);
+ const directCnt=hasDirect?d.directCount:d.rows.length;
+ const lowRel=hasDirect&&d.rows.length>=5&&(directCnt/d.rows.length)<0.4;
 
  const smallSample=d.rows.length<5;
  const sampleSub=fresh?.staleNews
   ?'最新 '+fresh.latestDate+'（已滞后 '+fresh.lagDays+' 天）'
-  :smallSample
-   ?'不足 5 条，占比易剧烈波动'
-   :(fresh?'最新 '+fresh.latestDate+' · 最多 30 条英文标题':'最新最多 30 条英文标题');
+  :lowRel
+   ?'直接提及仅 '+directCnt+'/'+d.rows.length+' 条（泛板块占比高）'
+   :smallSample
+    ?'不足 5 条，占比易剧烈波动'
+    :(hasDirect?'直接相关 '+directCnt+'/'+d.rows.length+' 条'+(fresh?' · 最新 '+fresh.latestDate:''):(fresh?'最新 '+fresh.latestDate+' · 最多 30 条英文标题':'最新最多 30 条英文标题'));
  kpiGrid(sec,[
-  {label:'去重标题样本',value:d.rows.length+' 条',valTone:(smallSample||fresh?.staleNews)?'warn-val':'',delta:fresh?.staleNews?'最新滞后 '+fresh.lagDays+' 天':smallSample?'样本偏少参考性弱':'净情绪 '+signedPct(net,1),deltaTone:(smallSample||fresh?.staleNews)?'warn':(net>=10?'up':net<=-10?'down':'neutral'),sub:sampleSub,tip:'净情绪 =（正面 − 负面）÷ 总条数，衡量标题字面舆情倾向；若样本少于 5 条或最新新闻距今超过 7 天，代表性显著下降。'},
+  {label:'去重标题样本',value:d.rows.length+' 条',valTone:(smallSample||fresh?.staleNews||lowRel)?'warn-val':'',delta:fresh?.staleNews?'最新滞后 '+fresh.lagDays+' 天':lowRel?'相关标题 '+directCnt+'/'+d.rows.length:smallSample?'样本偏少参考性弱':'净情绪 '+signedPct(net,1),deltaTone:(smallSample||fresh?.staleNews||lowRel)?'warn':(net>=10?'up':net<=-10?'down':'neutral'),sub:sampleSub,tip:'净情绪 =（正面 − 负面）÷ 总条数；若直接提及当前标的的标题占比低于 40% 或最新新闻距今超 7 天，总情绪易被行业/旧闻稀释。'},
   {label:'正面情绪',value:pct(pos/n*100,1),valTone:pos>0?'up':'',delta:pos+' 条',deltaTone:'up',sub:'措辞偏积极或利好',tip:'FinBERT 判为 Positive 的英文新闻标题占比。'},
   {label:'负面情绪',value:pct(neg/n*100,1),valTone:neg>0?'down':'',delta:neg+' 条',deltaTone:'down',sub:'措辞偏风险或利空',tip:'FinBERT 判为 Negative 的英文新闻标题占比。'},
   {label:'中性陈述',value:pct(neu/n*100,1),delta:neu+' 条',deltaTone:'neutral',sub:'客观事实或常规公告',tip:'无明显褒贬倾向的客观报道占比。'}
@@ -626,7 +631,7 @@ function renderSentimentSection(sec,d,err){
  let pick='全部',page=0;
  const pageSize=6;
  function draw(){
-  const rows=d.rows.filter(r=>pick==='全部'||pick===r.label);
+  const rows=d.rows.filter(r=>pick==='全部'?true:pick==='直接相关'?Boolean(r.direct):pick===r.label);
   list.replaceChildren();pager.replaceChildren();
   for(const b of filter.children)b.setAttribute('aria-pressed',String(b.dataset.pick===pick));
   for(const row of rows.slice(page*pageSize,page*pageSize+pageSize)){
@@ -634,7 +639,7 @@ function renderSentimentSection(sec,d,err){
    const tagCls=row.label==='正面'?'tag ok':row.label==='负面'?'tag warn':'tag';
    const tag=el('span',row.label+' '+fmt(row.confidence,'%',0),tagCls);
    const body=el('div','','story2-body');
-   const metaParts=[row['发布时间'],row['媒体']].filter(Boolean);
+   const metaParts=[row['发布时间'],row['媒体'],typeof row.direct==='boolean'?(row.direct?'直接相关':'行业/关联'):''].filter(Boolean);
    if(metaParts.length)body.append(el('span',metaParts.join(' · '),'story2-meta'));
    body.append(/^https?:\/\//i.test(row.原文)?link(row.新闻标题,row.原文):el('span',row.新闻标题));
    if(row.zh)body.append(el('span','机译参考：'+row.zh,'story2-zh'));
@@ -649,7 +654,8 @@ function renderSentimentSection(sec,d,err){
    pager.append(prev,el('span',(page+1)+' / '+Math.ceil(rows.length/pageSize)+' 页（共 '+rows.length+' 条）'),next);
   }
  }
- for(const [name,cnt] of [['全部',d.rows.length],...names.map(k=>[k,d.counts[k]||0])]){
+ const filterOpts=[['全部',d.rows.length],...(hasDirect?[['直接相关',directCnt]]:[]),...names.map(k=>[k,d.counts[k]||0])];
+ for(const [name,cnt] of filterOpts){
   const b=el('button',name+' ('+cnt+')');b.type='button';b.dataset.pick=name;
   b.onclick=()=>{pick=name;page=0;draw()};filter.append(b);
  }
@@ -881,12 +887,14 @@ const pageRenderers={
 
   const delisted=Boolean(prices.delisted_or_halted);
   const lagDays=Number(prices.price_lag_days||0);
+  const idChanged=Boolean(prices.identity_changed&&prices.resolved_symbol);
   renderTakeaway({
-   tone:delisted||(hasDcf&&(valData.residual/valData.value*100)>=70)?'warn':(periodRet>0?'up':''),
-   pill:delisted?'疑似退市 / 行情停更':'个股一站式速览',
-   headline:(delisted?'⚠ 行情停留在 '+dates.at(-1)+'（已停更 '+lagDays+' 天，非现价） · ':'')+(parts.join(' · ')||symbol+' 综合研究面板'),
-   body:(delisted?'重要警示：该标的最新收盘记录停留在 '+dates.at(-1)+'，距今已停更 '+lagDays+' 天，极可能已退市、并购退市或长期停牌，页面价格仅为历史最后交易日记录，切勿当作当前市价！ ':'')+'本页将行情、财报与分析师预期、自由现金流折现（DCF）与同业对比整合在同一视图。DCF 默认假设（8%/10%/2.5%）属保守基准（约 16× FCF），对高成长龙头常低于现价，请结合敏感性矩阵自行调整增速与折现率。',
+   tone:delisted||idChanged||(hasDcf&&(valData.residual/valData.value*100)>=70)?'warn':(periodRet>0?'up':''),
+   pill:idChanged?'标的身份变更警示':delisted?'疑似退市 / 行情停更':'个股一站式速览',
+   headline:(idChanged?'⚠ '+symbol+' 已被数据源重定向至 '+prices.resolved_symbol+'（请核实身份） · ':'')+(delisted?'⚠ 行情停留在 '+dates.at(-1)+'（已停更 '+lagDays+' 天，非现价） · ':'')+(parts.join(' · ')||symbol+' 综合研究面板'),
+   body:(idChanged?'重要警示：输入代码 '+symbol+' 已被数据源重定向至 '+prices.resolved_symbol+'（可能已更名、合并或代码复用），下方行情对应 '+prices.resolved_symbol+'，请先核实标的身份！ ':'')+(delisted?'重要警示：该标的最新收盘记录停留在 '+dates.at(-1)+'，距今已停更 '+lagDays+' 天，极可能已退市、并购退市或长期停牌，页面价格仅为历史最后交易日记录，切勿当作当前市价！ ':'')+'本页将行情、财报与分析师预期、自由现金流折现（DCF）与同业对比整合在同一视图。DCF 默认假设（8%/10%/2.5%）属保守基准（约 16× FCF），对高成长龙头常低于现价，请结合敏感性矩阵自行调整增速与折现率。',
    tags:[
+    ...(idChanged?[{text:'代码已重定向至 '+prices.resolved_symbol,kind:'caution'}]:[]),
     ...(delisted?[{text:'行情停更 '+lagDays+' 天（非现价）',kind:'caution'}]:[]),
     ...(periodRet!==null?[{text:'近 '+dates.length+' 日涨跌 '+signedPct(periodRet,1),kind:periodRet>0?'good':periodRet<0?'bad':''}]:[]),
     ...(valGap!==null?[{text:'DCF 隐含空间 '+signedPct(valGap,1),kind:valGap>0?'good':valGap<0?'bad':''}]:[]),
@@ -1252,13 +1260,16 @@ const pageRenderers={
   const smallSent=sData&&totalN<5;
   const fresh=newsFreshness(sData?.rows);
   const staleNews=Boolean(fresh?.staleNews);
+  const hasDirect=Number.isFinite(sData?.directCount);
+  const lowRel=hasDirect&&totalN>=5&&(sData.directCount/totalN)<0.4;
   renderTakeaway({
-   tone:(Number.isFinite(cpi)&&cpi>2.8)||smallSent||staleNews||(net!==null&&net<=-15)?'warn':(net!==null&&net>=15?'up':''),
+   tone:(Number.isFinite(cpi)&&cpi>2.8)||smallSent||staleNews||lowRel||(net!==null&&net<=-15)?'warn':(net!==null&&net>=15?'up':''),
    pill:'微观舆情 × 宏观背景',
    headline:symbol+' 标题舆情'+moodTxt+(net!==null?'（净情绪 '+signedPct(net,1)+'）':'')+(macroParts.length?'　|　美国宏观：'+macroParts.join(' · '):''),
-   body:'将个股短期新闻情绪与美国宏观周期并置观察：FinBERT 仅评估最近最多 30 条英文标题字面语气，不反映正文与预期差；'+(staleNews?'注意：最新一条英文新闻发布于 '+fresh.latestText+'（距今已 '+fresh.lagDays+' 天），该期间媒体覆盖稀疏，不代表近期实时舆情；':'')+(smallSent?'当前仅抓取到 '+totalN+' 条英文新闻，样本过少不具统计代表性；':'')+'宏观利率与 CPI 相对 2.0% 目标的偏离度决定整体权益估值水位与贴现率环境。',
+   body:'将个股短期新闻情绪与美国宏观周期并置观察：FinBERT 仅评估最近最多 30 条英文标题字面语气，不反映正文与预期差；'+(lowRel?'注意：仅 '+sData.directCount+'/'+totalN+' 条标题直接提及 '+symbol+(Number.isFinite(sData.directNet)?'（直接相关净情绪 '+signedPct(sData.directNet,1)+'）':'')+'，其余多为行业/泛板块关联新闻，总净情绪易被大盘稀释；':'')+(staleNews?'注意：最新一条英文新闻发布于 '+fresh.latestText+'（距今已 '+fresh.lagDays+' 天），该期间媒体覆盖稀疏，不代表近期实时舆情；':'')+(smallSent?'当前仅抓取到 '+totalN+' 条英文新闻，样本过少不具统计代表性；':'')+'宏观利率与 CPI 相对 2.0% 目标的偏离度决定整体权益估值水位与贴现率环境。',
    tags:[
     ...(net!==null?[{text:'个股净情绪 '+signedPct(net,1),kind:net>=10?'good':net<=-10?'bad':''}]:[]),
+    ...(hasDirect?[{text:'直接相关标题 '+sData.directCount+'/'+totalN,kind:lowRel?'caution':''}]:[]),
     ...(staleNews?[{text:'最新新闻已滞后 '+fresh.lagDays+' 天（'+fresh.latestDate+'），非近一周舆情',kind:'caution'}]:[]),
     ...(smallSent?[{text:'舆情样本偏少（仅 '+totalN+' 条）',kind:'caution'}]:[]),
     ...(Number.isFinite(cpi)?[{text:'CPI 偏离 2% 目标 '+signed(cpi-2,' pct',2),kind:cpi>2.5?'caution':'good'}]:[]),

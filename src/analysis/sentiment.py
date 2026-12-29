@@ -52,13 +52,14 @@ def _missing_files(folder: Path) -> list[str]:
 def model_status(path: Path | None = None) -> dict:
     folder = Path(path) if path is not None else ROOT / "models" / "finbert"
     if not _missing_files(folder):
+        disk_bytes = sum((folder / name).stat().st_size for name in MODEL_FILES)
         with STATE_LOCK:
             return {
                 "state": "ready",
                 "file": "",
-                "host": _STATUS["host"],
-                "downloaded": _STATUS["downloaded"],
-                "total": _STATUS["total"],
+                "host": _STATUS["host"] or "local",
+                "downloaded": _STATUS["downloaded"] or disk_bytes,
+                "total": _STATUS["total"] or disk_bytes,
                 "percent": 100.0,
                 "error": "",
             }
