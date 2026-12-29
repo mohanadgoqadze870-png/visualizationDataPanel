@@ -77,6 +77,7 @@ CATALOG = [
     ("AXP", "美国运通", "American Express Company", ["运通"]),
     ("PYPL", "贝宝", "PayPal Holdings Inc.", ["支付"]),
     ("COIN", "Coinbase", "Coinbase Global Inc.", ["加密交易所"]),
+    ("MSTR", "Strategy / 微策略", "Strategy Inc.", ["microstrategy", "微策略", "比特币"]),
     ("HOOD", "Robinhood", "Robinhood Markets Inc.", ["罗宾汉"]),
     ("BLK", "贝莱德", "BlackRock Inc.", ["资管"]),
     ("LLY", "礼来", "Eli Lilly and Company", ["减肥药", "医药"]),
@@ -276,6 +277,25 @@ def search_symbols(query: str, *, limit: int = 8, root=None, allow_remote: bool 
     if len(scored) < limit or not any(s[0] >= 90 for s in scored):
         evaluate(_cached_sec_tickers(root))
 
+    # Query live US equity directory BEFORE truncating to limit so real remote hits
+    # outrank weak local fuzzy matches (score 60-75)
+    if (
+        allow_remote
+        and len(q) >= 2
+        and q.isascii()
+        and not any(s[0] >= 90 for s in scored)
+    ):
+        for rank, item in enumerate(_remote_stockanalysis_search(q, limit=limit)):
+            scored.append(
+                (
+                    85.0 - rank * 0.5,
+                    item["symbol"],
+                    item["zh"],
+                    item["en"],
+                    item["reason"],
+                )
+            )
+
     scored.sort(key=lambda x: (-x[0], len(x[1]), x[1]))
     seen = set()
     results = []
@@ -286,19 +306,4 @@ def search_symbols(query: str, *, limit: int = 8, root=None, allow_remote: bool 
         results.append({"symbol": sym, "zh": zh, "en": en, "reason": reason})
         if len(results) >= limit:
             break
-
-    # Fall back to live US equity directory for newly listed or rare stocks
-    if (
-        allow_remote
-        and len(q) >= 2
-        and q.isascii()
-        and (len(results) < limit or not any(s[0] >= 90 for s in scored))
-    ):
-        for item in _remote_stockanalysis_search(q, limit=limit):
-            if item["symbol"] in seen:
-                continue
-            seen.add(item["symbol"])
-            results.append(item)
-            if len(results) >= limit:
-                break
     return results
