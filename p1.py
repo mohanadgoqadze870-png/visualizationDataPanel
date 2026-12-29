@@ -213,6 +213,7 @@ class Handler(BaseHTTPRequestHandler):
                         "model": res.model,
                         "text": res.text,
                         "reason": res.reason,
+                        "usage": res.usage,
                     }
                 )
             if self.path == "/stream":
@@ -273,6 +274,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.reply({"error": msg, "code": "unsupported_instrument"}, 400)
             elif "ETF 基金" in msg or "为优先股" in msg:
                 self.reply({"error": msg, "code": "not_applicable"}, 400)
+            elif "HTTP 402" in msg or "免费套餐" in msg:
+                self.reply({"error": msg, "code": "plan_restricted"}, 402)
             elif "HTTP 404" in msg or "未找到该股票代码" in msg:
                 self.reply({"error": msg, "code": "not_found"}, 404)
             elif any(

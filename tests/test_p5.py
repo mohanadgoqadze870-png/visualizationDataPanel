@@ -942,3 +942,97 @@ def test_round4_relevance_preferred_dwac_fake_key_split_guard_and_model_bytes(tm
     df_sp, _ = Market(cfg, cache_sp, "SPLIT").prices()
     # Pre-split 2026-12-23 (990.0) must be discarded rather than spliced with post-split 100.0
     assert len(df_sp) == 2 and "2026-12-23" not in set(df_sp["日期"])
+
+
+def test_round5_adr_filings_fmp_402_ai_401_usage_sec_chinese_and_form4_cache(tmp_path):
+    from datetime import date
+    from src.analysis import llm_summary
+    from src.config import save_credentials
+    from src.providers.edgar import Edgar
+
+    # 1. SEC_USER_AGENT Chinese name gets specific helpful error
+    with pytest.raises(ValueError, match="仅支持英文姓名与邮箱"):
+        save_credentials({"SEC_USER_AGENT": "张三 test@example.com"}, root=tmp_path)
+
+    save_credentials(
+        {
+            "SEC_USER_AGENT": "ZhangSan test@example.com",
+            "FMP_API_KEY": "dummy_fmp_key",
+            "OLLAMA_API_KEY": "dummy_ai_key",
+            "OLLAMA_BASE_URL": "https://ollama.com/v1",
+            "OLLAMA_MODEL": "glm-5.3-flash",
+        },
+        root=tmp_path,
+    )
+    cfg = load(tmp_path)
+    with database(cfg.db):
+        pass
+
+    # 2. FMP 402 free-plan restriction gives clear plan message
+    c_fmp = Cache(tmp_path / "fmp402.sqlite3", httpx.MockTransport(lambda req: httpx.Response(402, text="Premium Query Parameter")))
+    with pytest.raises(Unavailable, match="免费套餐"):
+        Market(cfg, c_fmp, "GOOG").fmp()
+
+    # 3. AI 401 gives actionable mismatch diagnostic; 200 captures usage tokens
+    r401 = llm_summary.summarize("# 报告\nNVDA", cfg, transport=httpx.MockTransport(lambda req: httpx.Response(401)))
+    assert r401.status == "degraded" and "同属同一家服务商" in r401.reason and "ollama.com" in r401.reason
+
+    r200 = llm_summary.summarize(
+        "# 报告\nNVDA",
+        cfg,
+        transport=httpx.MockTransport(
+            lambda req: httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": "核心观察：稳健"}}],
+                    "usage": {"prompt_tokens": 120, "completion_tokens": 30, "total_tokens": 150},
+                },
+            )
+        ),
+    )
+    assert r200.status == "ok" and r200.usage["total_tokens"] == 150
+    assert "150 tokens" in llm_summary.format_ai_section(r200)
+
+    # 4. ADR 20-F / 6-K filings supported & Form 4 force-refresh skips re-downloading immutable XMLs
+    xml_fetches = {"n": 0}
+    index_fetches = {"n": 0}
+
+    def sec_handler(req):
+        u = str(req.url)
+        if "company_tickers.json" in u:
+            return httpx.Response(200, json={"0": {"cik_str": 1329099, "ticker": "BIDU", "title": "Baidu"}})
+        if "CIK0001329099.json" in u:
+            index_fetches["n"] += 1
+            return httpx.Response(
+                200,
+                json={
+                    "filings": {
+                        "recent": {
+                            "form": ["20-F", "6-K", "4"],
+                            "primaryDocument": ["bidu-20f.htm", "bidu-6k.htm", "f4.xml"],
+                            "accessionNumber": ["0001-01", "0001-02", "0001-03"],
+                            "reportDate": ["2025-12-31", "2026-11-15", "2026-12-20"],
+                            "filingDate": ["2026-03-15", "2026-11-18", "2026-12-22"],
+                        }
+                    }
+                },
+            )
+        if u.endswith("f4.xml"):
+            xml_fetches["n"] += 1
+            return httpx.Response(
+                200,
+                text='<ownershipDocument><reportingOwner><reportingOwnerId><rptOwnerCik>1</rptOwnerCik><rptOwnerName>Exec</rptOwnerName></reportingOwnerId></reportingOwner><nonDerivativeTransaction><transactionDate><value>2026-12-20</value></transactionDate><transactionCoding><transactionCode>S</transactionCode></transactionCoding><transactionAmounts><transactionShares><value>10</value></transactionShares></transactionAmounts></nonDerivativeTransaction></ownershipDocument>',
+            )
+        return httpx.Response(404)
+
+    c_sec = Cache(tmp_path / "sec5.sqlite3", httpx.MockTransport(sec_handler))
+    ed = Edgar(cfg, c_sec, "BIDU")
+    df_fil, _ = ed.filings()
+    assert df_fil["表单"].tolist() == ["20-F", "6-K"]
+
+    ed.form4(days=90, as_of=date(2026, 12, 29))
+    assert xml_fetches["n"] == 1
+    # Force-refresh re-fetches submissions index, but reuses immutable cached XML!
+    with c_sec.force_refresh(True):
+        ed.form4(days=90, as_of=date(2026, 12, 29))
+    assert index_fetches["n"] >= 2 and xml_fetches["n"] == 1

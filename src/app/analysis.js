@@ -944,15 +944,16 @@ const pageRenderers={
    panel('分析师一致盈利预期','',dGrid).append(el('div',forecasts.error||'暂无分析师预期数据。','empty-note'));
   }
 
-  // SEC 10-K/10-Q/8-K filings table
+  // SEC 10-K/10-Q/8-K/20-F/6-K filings table
   if(filings&&!filings.needsSec&&!filings.error&&filings.rows?.length){
+   const formLabel=f=>f==='10-K'?'年报':f==='10-Q'?'季报':f==='20-F'?'年报 (ADR)':f==='6-K'?'季报/公告 (ADR)':'重大事项';
    const secRows=filings.rows.map(r=>[
     r['披露日期']||'—',
-    {text:r['表单']||'—',badge:r['表单']==='10-K'?'年报':r['表单']==='10-Q'?'季报':'重大事项',badgeCls:r['表单']==='10-K'?'buy':''},
+    {text:r['表单']||'—',badge:formLabel(r['表单']),badgeCls:(r['表单']==='10-K'||r['表单']==='20-F')?'buy':''},
     r['报告期']||'—',
     /^https:\/\//i.test(r['原文']||'')?link('SEC 原文',r['原文']):'—'
    ]);
-   table(s1.sec,'SEC 近期财报与重大事项申报（10-K / 10-Q / 8-K）',['披露日期','表单','报告期','官方原文'],secRows,{sub:'直连 SEC EDGAR 官方归档',initialLimit:6});
+   table(s1.sec,'SEC 近期财报与重大事项申报（10-K / 10-Q / 8-K / 20-F / 6-K）',['披露日期','表单','报告期','官方原文'],secRows,{sub:'直连 SEC EDGAR 官方归档（含中概/海外 ADR 的 20-F / 6-K）',initialLimit:6});
   }else if(filings?.needsSec){
    const fp=panel('SEC 近期财报与重大事项申报（10-K / 10-Q / 8-K）','免费免 Key，只需填联系邮箱即可直连 SEC EDGAR',s1.sec);
    const note=el('div','','empty-note');
@@ -1000,9 +1001,11 @@ const pageRenderers={
     const res=await postJson('/analysis/ai',{context:lines.join('\n')},panelToken);
     if(res.error){aiOut.textContent=res.error;return}
     if(res.status==='ok'&&res.text){
+     const u=res.usage;
+     const usageTxt=u&&u.total_tokens?(' · 消耗 '+u.total_tokens.toLocaleString('zh-CN')+' tokens（输入 '+(u.prompt_tokens||0).toLocaleString('zh-CN')+' / 输出 '+(u.completion_tokens||0).toLocaleString('zh-CN')+'）'):'';
      aiOut.className='panel ai-result';
      aiOut.replaceChildren(
-      el('div','AI 生成，仅供参考 · 模型 '+res.model+'（云端 OpenAI 兼容接口，仅基于上方已核验数据）','ai-badge'),
+      el('div','AI 生成，仅供参考 · 模型 '+res.model+usageTxt+'（云端 OpenAI 兼容接口，仅基于上方已核验数据）','ai-badge'),
       el('pre',res.text,'ai-text')
      );
     }else{

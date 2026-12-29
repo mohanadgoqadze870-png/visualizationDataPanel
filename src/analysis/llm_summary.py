@@ -19,6 +19,7 @@ class SummaryResult:
     model: str
     status: str  # "ok" | "skipped" | "degraded"
     reason: str = ""
+    usage: dict | None = None
 
 
 def summarize(
@@ -90,12 +91,23 @@ def summarize(
     try:
         with httpx.Client(timeout=timeout, transport=transport) as client:
             resp = client.post(url, json=payload, headers=headers)
+        if resp.status_code in (401, 403):
+            return SummaryResult(
+                text=None,
+                model=model,
+                status="degraded",
+                reason=(
+                    f"AI 接口鉴权失败（HTTP {resp.status_code}，当前地址 {cfg.base_url} / 模型 {model}）："
+                    "请检查 API Key、Base URL 与模型名称是否同属同一家服务商"
+                    "（例如使用 DeepSeek Key 时须将 Base URL 改为 https://api.deepseek.com/v1、模型改为 deepseek-chat），已静默降级为纯规则报告"
+                ),
+            )
         if resp.status_code != 200:
             return SummaryResult(
                 text=None,
                 model=model,
                 status="degraded",
-                reason=f"Ollama 接口返回 HTTP {resp.status_code}，已静默降级为纯规则报告",
+                reason=f"AI 接口返回 HTTP {resp.status_code}（当前地址 {cfg.base_url} / 模型 {model}），请核对 Base URL 与模型名是否正确，已静默降级为纯规则报告",
             )
         body = resp.json()
         content = (
@@ -104,6 +116,14 @@ def summarize(
             .get("content", "")
             .strip()
         )
+        raw_usage = body.get("usage")
+        usage = None
+        if isinstance(raw_usage, dict):
+            usage = {
+                k: int(raw_usage[k])
+                for k in ("prompt_tokens", "completion_tokens", "total_tokens")
+                if isinstance(raw_usage.get(k), (int, float))
+            } or None
         if not content:
             return SummaryResult(
                 text=None,
@@ -111,7 +131,7 @@ def summarize(
                 status="degraded",
                 reason="模型未返回有效文本，已静默降级为纯规则报告",
             )
-        return SummaryResult(text=content, model=model, status="ok")
+        return SummaryResult(text=content, model=model, status="ok", usage=usage)
     except Exception as exc:
         return SummaryResult(
             text=None,
@@ -123,9 +143,13 @@ def summarize(
 
 def format_ai_section(result: SummaryResult) -> str:
     if result.status == "ok" and result.text:
+        usage_txt = ""
+        if result.usage and result.usage.get("total_tokens"):
+            u = result.usage
+            usage_txt = f" · 消耗 {u['total_tokens']:,} tokens（输入 {u.get('prompt_tokens', 0):,} / 输出 {u.get('completion_tokens', 0):,}）"
         return (
             "## AI 解读摘要（AI 生成，仅供参考）\n\n"
-            f"> **合规提示**：本段由模型 `{result.model}` 仅基于上方已核验的结构化数据与来源标注生成，"
+            f"> **合规提示**：本段由模型 `{result.model}` 仅基于上方已核验的结构化数据与来源标注生成{usage_txt}，"
             "不产生新增财务预测，不构成投资建议。\n\n"
             f"{result.text}\n"
         )

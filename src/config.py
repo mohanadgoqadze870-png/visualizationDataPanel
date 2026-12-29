@@ -57,13 +57,14 @@ def save_credentials(changes, clear=(), root=ROOT):
         raise ValueError("配置项不正确")
     updates = {}
     for key, raw in changes.items():
-        if (
-            not isinstance(raw, str)
-            or len(raw) > 512
-            or not raw.isascii()
-            or not raw.isprintable()
-        ):
-            raise ValueError("请检查输入，不能包含换行或非英文字符")
+        if not isinstance(raw, str) or len(raw) > 512 or not raw.isprintable():
+            raise ValueError("请检查输入，不能包含换行或控制字符")
+        if not raw.isascii():
+            if key == "SEC_USER_AGENT":
+                raise ValueError(
+                    "SEC 联系信息仅支持英文姓名与邮箱（美国 SEC 规定 HTTP User-Agent 不可含中文），例如：ZhangSan you@example.com"
+                )
+            raise ValueError("请检查输入，不能包含中文或非 ASCII 字符")
         value = raw.strip()
         if not value:
             continue

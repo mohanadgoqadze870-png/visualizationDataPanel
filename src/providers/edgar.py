@@ -258,7 +258,7 @@ class Edgar(Market):
 
     def filings(self):
         cik = self.issuer()
-        p, files = self.recent(cik, ["10-K", "10-Q", "8-K"])
+        p, files = self.recent(cik, ["10-K", "10-Q", "8-K", "20-F", "6-K"])
         rows = []
         for f in files[:25]:
             save_sec(self.cfg.db, p[1], cik, f)
@@ -299,7 +299,10 @@ class Edgar(Market):
                 continue
             checked += 1
             base_url = archive(cik, f)
-            p = self.sec(base_url + doc, 86400 * 7)
+            # Individual filed Form 4 XMLs are immutable; keep cache active even during force-refresh
+            # while the submissions index above was already refreshed.
+            with self.cache.force_refresh(False):
+                p = self.sec(base_url + doc, 86400 * 7)
             last_packet = p
             parsed = form4_rows(p[0], filing_url=base_url + f["primaryDocument"])
             if parsed:

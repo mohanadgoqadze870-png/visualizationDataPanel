@@ -219,6 +219,10 @@ class Cache:
                         raise Unavailable(
                             "HTTP 404，未找到该股票代码或目标页面不存在（请核对代码是否正确）"
                         )
+                    if r.status_code == 402:
+                        raise Unavailable(
+                            "HTTP 402，当前 API 免费套餐未包含该标的或接口（如 FMP 免费版仅开放部分白名单股票，可改看公开财报摘要或升级套餐）"
+                        )
                     if r.status_code in (401, 403):
                         raise Unavailable(
                             f"HTTP {r.status_code}，{key or 'API'} 密钥无效或无访问权限，请检查密钥"
