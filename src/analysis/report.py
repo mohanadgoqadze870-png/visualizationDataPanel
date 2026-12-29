@@ -17,8 +17,8 @@ from src.storage.watchlist import load_watchlist
 
 REPORT_NAME_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})_watchlist(?:_v(\d+))?\.md$")
 US_EASTERN = ZoneInfo("America/New_York")
-DEFAULT_RETENTION_DAYS = 90
-DEFAULT_RETENTION_KEEP_MIN = 30
+DEFAULT_RETENTION_DAYS = 30
+DEFAULT_RETENTION_KEEP_MIN = 14
 
 
 @dataclass(frozen=True)
@@ -461,17 +461,17 @@ def _build_signals(items, macro_series, port_summary, trade_day: str):
     return signals
 
 
-def _allocate_report_path(out_dir: Path, day: str) -> Path:
-    """Return a non-overwriting report path for a given trade day."""
-    base = out_dir / f"{day}_watchlist.md"
-    if not base.exists():
-        return base
-    ver = 2
-    while True:
-        cand = out_dir / f"{day}_watchlist_v{ver}.md"
-        if not cand.exists():
-            return cand
-        ver += 1
+def _cleanup_superseded_same_day(out_dir: Path, day: str) -> list[str]:
+    """Remove legacy _v2/_v3 duplicates for the same trading day once replaced by the latest edition."""
+    removed = []
+    for p in out_dir.glob(f"{day}_watchlist_v*.md"):
+        if REPORT_NAME_RE.fullmatch(p.name):
+            try:
+                p.unlink()
+                removed.append(p.name)
+            except OSError:
+                pass
+    return removed
 
 
 def _report_sort_key(name: str):
@@ -937,8 +937,9 @@ def generate_watchlist_report(
 
     out_dir = cfg.root / "reports"
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = _allocate_report_path(out_dir, trade_day)
+    out_path = out_dir / f"{trade_day}_watchlist.md"
     atomic_write_text(out_path, full_markdown)
+    _cleanup_superseded_same_day(out_dir, trade_day)
     prune_old_reports(cfg.root, as_of=ref_day)
 
     failed_symbols = [it["symbol"] for it in items if it.get("price_failed")]
@@ -985,3 +986,13 @@ def read_report(name, root=None):
     if not path.is_file():
         raise FileNotFoundError("未找到对应日报文件")
     return path.read_text(encoding="utf8")
+
+
+def delete_report(name, root=None) -> str:
+    if not isinstance(name, str) or not REPORT_NAME_RE.fullmatch(name):
+        raise ValueError("报告文件名不正确")
+    path = Path(ROOT if root is None else root) / "reports" / name
+    if not path.is_file():
+        raise FileNotFoundError("未找到对应日报文件")
+    path.unlink()
+    return name

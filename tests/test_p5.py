@@ -1145,15 +1145,21 @@ def test_round6_halted_all_down_direct_sentiment_and_valuation_period(tmp_path, 
     # Valuation data period annotated
     assert "TTM·2026-12-28" in res.markdown and "估值与盈利（TTM · 截至 2026-12-28）" in res.markdown
 
-    # Second run on same trade day must NOT overwrite first report -> creates _v2.md
+    # Second run on same trade day keeps 1 latest report per trade day & cleans legacy _v2 duplicates
+    legacy_dup = tmp_path / "reports" / "2026-12-28_watchlist_v2.md"
+    legacy_dup.write_text("# superseded old version", encoding="utf8")
     res2 = report.generate_watchlist_report(
         cache, cfg, include_ai=False, now=datetime(2026, 12, 29, 2, 0, tzinfo=UTC)
     )
-    assert res2.path.name == "2026-12-28_watchlist_v2.md"
-    assert res.path.is_file() and res2.path.is_file()
+    assert res2.path.name == "2026-12-28_watchlist.md"
+    assert not legacy_dup.exists()
     listed = report.list_reports(tmp_path)
-    assert [x["name"] for x in listed[:2]] == ["2026-12-28_watchlist_v2.md", "2026-12-28_watchlist.md"]
-    assert "NVDA" in report.read_report("2026-12-28_watchlist_v2.md", tmp_path)
+    assert [x["name"] for x in listed] == ["2026-12-28_watchlist.md"]
+    assert "NVDA" in report.read_report("2026-12-28_watchlist.md", tmp_path)
+    with pytest.raises(ValueError):
+        report.delete_report("../.env", tmp_path)
+    assert report.delete_report("2026-12-28_watchlist.md", tmp_path) == "2026-12-28_watchlist.md"
+    assert report.list_reports(tmp_path) == []
 
 
 def test_round6_intraday_bar_excluded_and_job_status_and_truncation_and_retention(tmp_path, monkeypatch):

@@ -250,6 +250,17 @@ class Handler(BaseHTTPRequestHandler):
 
                 start_background_download()
                 return self.reply(model_status())
+            if self.path == "/report/delete":
+                from src.analysis.report import delete_report
+                from src.scheduler import automation_snapshot
+
+                try:
+                    deleted = delete_report(data.get("name"))
+                except ValueError as e:
+                    return self.reply({"error": str(e)}, 400)
+                except FileNotFoundError as e:
+                    return self.reply({"error": str(e)}, 404)
+                return self.reply({"deleted": deleted, "snapshot": automation_snapshot()})
             if self.path == "/automation/run":
                 from src.scheduler import JOB_FUNCS, automation_snapshot
 

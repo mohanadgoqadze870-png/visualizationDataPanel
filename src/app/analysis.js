@@ -2442,6 +2442,23 @@ $('#reportDownloadBtn').onclick=()=>{
  const a=document.createElement('a');a.href=href;a.download=currentReportName;a.click();
  setTimeout(()=>URL.revokeObjectURL(href),1000);
 };
+$('#reportDeleteBtn').onclick=async()=>{
+ if(!currentReportName)return;
+ const target=currentReportName;
+ try{
+  if(!panelToken){
+   const st=await (await fetch('/status')).json();
+   panelToken=st.token;
+  }
+  const r=await postJson('/report/delete',{name:target},panelToken);
+  if(r.error){$('#autoMsg').textContent=r.error;return}
+  currentReportName='';currentReportMd='';
+  renderAutomation(r.snapshot);
+  $('#autoMsg').textContent='已删除旧日报：'+target;
+ }catch{
+  $('#autoMsg').textContent='删除失败，请检查本机服务。';
+ }
+};
 
 async function triggerJob(jobId,btn){
  btn.disabled=true;
