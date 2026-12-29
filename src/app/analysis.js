@@ -473,6 +473,16 @@ function renderValuationSection(sec,head,d,err){
   sec.append(el('div',err||'当前标的无法计算简化 DCF 估值（可能自由现金流为负或缺失，未填估算值）。','empty-note'));
   return;
  }
+ if(d.dcfAvailable===false||!Number.isFinite(d.value)){
+  kpiGrid(sec,[
+   {label:'DCF 情景估值',value:'不适用',valTone:'warn-val',delta:'自由现金流非正',deltaTone:'warn',sub:'绝不填估算值',tip:'永续增长 DCF 要求每股自由现金流为正；高资本开支或亏损期公司应结合 PE/PS 与同业倍数评估。'},
+   {label:'最近收盘价',value:money(d.close),delta:'52 周 '+signedPct(d.change),deltaTone:tone(d.change)||'neutral',sub:'交易日 '+d.date,tip:'市场最近一个交易日未复权收盘价。'},
+   {label:'自由现金流底座',value:money(d.fcf),valTone:Number.isFinite(d.fcf)&&d.fcf<0?'down':'',delta:'市盈率 '+fmt(d.pe,'×'),deltaTone:'neutral',sub:'预期 PE '+fmt(d.forward,'×')+' · PS '+fmt(d.ps,'×'),tip:'每股自由现金流（FCF/Share）为负通常源于高额资本开支或经营现金流承压。'},
+   {label:'每股收益 (EPS)',value:money(d.eps),delta:'净利率 '+pct(d.margin),deltaTone:'neutral',sub:'ROE '+pct(d.roe),tip:'每股收益与盈利质量参考，可与下方同业横评交叉对照。'}
+  ]);
+  sec.append(el('div',(d.dcfReason||'每股自由现金流缺失或非正，未计算永续增长估值')+'（不适用简化 DCF 模型，请参考上方市盈率/市销率与下方同业对比）。','empty-note'));
+  return;
+ }
  const [g,r,t]=d.assumptions;
  const gap=(d.value/d.close-1)*100;
  const termShare=d.residual/d.value*100;
@@ -848,8 +858,9 @@ const pageRenderers={
   const minP=closes.length?Math.min(...closes.filter(Number.isFinite)):null;
 
   const valData=!valuation.error?valuation.data:null;
+  const hasDcf=Boolean(valData&&valData.dcfAvailable!==false&&Number.isFinite(valData.value)&&Number.isFinite(valData.close));
   const peersData=!peers.error?peers.data:null;
-  const valGap=valData?((valData.value/valData.close-1)*100):null;
+  const valGap=hasDcf?((valData.value/valData.close-1)*100):null;
   const peerSelf=peersData?peersData.rows[0]:null;
   const peRel=(peerSelf&&Number.isFinite(peerSelf.pe)&&Number.isFinite(peersData.median.pe)&&peersData.median.pe>0)?((peerSelf.pe/peersData.median.pe-1)*100):null;
 
@@ -859,6 +870,7 @@ const pageRenderers={
   const parts=[];
   if(Number.isFinite(lastClose))parts.push('最近收盘 '+money(lastClose)+(periodRet!==null?'（近区间 '+signedPct(periodRet,1)+'）':''));
   if(valGap!==null)parts.push('DCF 情景估值 '+money(valData.value)+'（'+signedPct(valGap,1)+'）');
+  else if(valData&&valData.dcfAvailable===false)parts.push('FCF/股 '+money(valData.fcf)+'（不适用 DCF）');
   if(peRel!==null){
    const peerCnt=(peersData?.rows?.length||1)-1;
    const peerRef=peerCnt===1?('可比股 '+peersData.rows[1].symbol):'同业中位数';
@@ -866,14 +878,15 @@ const pageRenderers={
   }
 
   renderTakeaway({
-   tone:valData&&(valData.residual/valData.value*100)>=70?'warn':(periodRet>0?'up':''),
+   tone:hasDcf&&(valData.residual/valData.value*100)>=70?'warn':(periodRet>0?'up':''),
    pill:'个股一站式速览',
    headline:parts.join(' · ')||symbol+' 综合研究面板',
    body:'本页将行情、财报与分析师预期、自由现金流折现（DCF）与同业对比整合在同一视图。DCF 估值高度依赖增长与折现假设，分析师预期并非实际业绩，请结合敏感性矩阵与同业盈利质量交叉印证。',
    tags:[
     ...(periodRet!==null?[{text:'近 '+dates.length+' 日涨跌 '+signedPct(periodRet,1),kind:periodRet>0?'good':periodRet<0?'bad':''}]:[]),
     ...(valGap!==null?[{text:'DCF 隐含空间 '+signedPct(valGap,1),kind:valGap>0?'good':valGap<0?'bad':''}]:[]),
-    ...(valData&&valData.residual/valData.value>=0.7?[{text:'DCF 终值占比 '+pct(valData.residual/valData.value*100,1),kind:'caution'}]:[]),
+    ...(valData&&valData.dcfAvailable===false?[{text:'FCF 为负 · 不适用 DCF',kind:'caution'}]:[]),
+    ...(hasDcf&&valData.residual/valData.value>=0.7?[{text:'DCF 终值占比 '+pct(valData.residual/valData.value*100,1),kind:'caution'}]:[]),
     ...(peRel!==null?[{text:'PE 相对同业 '+signedPct(peRel,1),kind:peRel<0?'good':'caution'}]:[])
    ]
   });
@@ -881,11 +894,18 @@ const pageRenderers={
   // Section 1: 行情 + 财报 + 分析师预期
   const s1=createSection('sec-market','PART 01','行情走势 · 财报与盈利预期','日线价格轨迹、历史年度业绩与一致预期');
   const latestFin=(!financials.error&&financials.rows?.length)?financials.rows[0]:null;
+  const finCols=latestFin?Object.keys(latestFin):[];
+  const revKey=finCols.find(k=>k.startsWith('营收'));
+  const niKey=finCols.find(k=>k.startsWith('净利'));
+  const epsKey=finCols.find(k=>k.startsWith('EPS'));
+  const finCur=financials.currency||'USD';
+  const finUnit=financials.unit||'百万';
+  const finUnitLbl=finCur==='USD'?(finUnit+'美元'):(finUnit+' '+finCur);
   const latestFc=(!forecasts.error&&forecasts.rows?.length)?forecasts.rows[0]:null;
   kpiGrid(s1.sec,[
    {label:'最新收盘价',value:money(lastClose),valTone:tone(periodRet),delta:periodRet!==null?'区间 '+signedPct(periodRet,1):'—',deltaTone:tone(periodRet)||'neutral',sub:dates.at(-1)?'交易日 '+dates.at(-1):'行情暂缺',tip:'最新复权/收盘价及当前窗口内的累计涨跌幅。'},
    {label:'区间极值范围',value:Number.isFinite(minP)&&Number.isFinite(maxP)?money(minP)+' – '+money(maxP):'—',delta:dates.length?dates.length+' 交易日':'—',deltaTone:'neutral',sub:'观察窗口内收盘最低至最高',tip:'展示当前行情窗口内的收盘价格波动区间。'},
-   {label:'最新财报营收',value:latestFin&&latestFin['营收（百万美元）']?String(latestFin['营收（百万美元）'])+' M':'—',delta:latestFin?String(latestFin['财年']):'暂缺',deltaTone:'neutral',sub:latestFin&&latestFin['净利（百万美元）']?'净利 '+latestFin['净利（百万美元）']+' M · EPS '+latestFin['EPS（美元）']:'单位：百万美元',tip:'来自公开财报摘要表的最新报告期/TTM 营业收入与净利润。'},
+   {label:'最新财报营收',value:latestFin&&revKey&&latestFin[revKey]?String(latestFin[revKey])+(finUnit==='百万'?' M':''):'—',delta:latestFin?String(latestFin['财年']):'暂缺',deltaTone:finCur!=='USD'?'warn':'neutral',sub:latestFin&&niKey&&latestFin[niKey]?'净利 '+latestFin[niKey]+' · EPS '+(epsKey?latestFin[epsKey]:'—')+'（'+finUnitLbl+'）':'单位：'+finUnitLbl,tip:'来自公开财报摘要表的最新报告期/TTM 营业收入与净利润；海外 ADR 按原披露币种列示，不自动换汇。'},
    {label:'分析师预期 EPS',value:latestFc&&latestFc['平均 EPS']?String(latestFc['平均 EPS']):'—',delta:latestFc?String(latestFc['预测财年']):'暂缺',deltaTone:'warn',sub:latestFc&&latestFc['平均营收']?'预期营收 '+latestFc['平均营收']:'分析师一致预期，非实际业绩',tip:'市场卖方分析师一致预期均值，存在随财报季频繁上调或下修的现实风险。'}
   ]);
 
@@ -897,7 +917,7 @@ const pageRenderers={
   const dGrid=el('div','','detail-grid');s1.sec.append(dGrid);
   if(!financials.error&&financials.rows?.length){
    const fCols=Object.keys(financials.rows[0]);
-   table(dGrid,'历史财报摘要（百万美元）',fCols,financials.rows.map(r=>fCols.map(k=>r[k]??'—')),{sub:'公开财报口径，缺失显示 —'});
+   table(dGrid,'历史财报摘要（'+finUnitLbl+'）',fCols,financials.rows.map(r=>fCols.map(k=>r[k]??'—')),{sub:finCur!=='USD'?'披露币种为 '+finCur+'，美股股价为 USD，跨币种对比请注意汇率换算':'公开财报口径，缺失显示 —'});
   }else{
    panel('历史财报摘要','',dGrid).append(el('div',financials.error||'暂无财报摘要数据。','empty-note'));
   }
@@ -951,7 +971,8 @@ const pageRenderers={
     '标的：'+symbol,
     '行情：最近收盘 '+money(lastClose)+'（近 '+dates.length+' 日 '+signedPct(periodRet,1)+'，区间 '+money(minP)+' - '+money(maxP)+'）'
    ];
-   if(valData)lines.push('简化DCF：估值 '+money(valData.value)+'/股，较现价 '+signedPct(valGap,1)+'，终值占比 '+pct(valData.residual/valData.value*100,1)+'，PE '+fmt(valData.pe,'×')+'，EPS '+money(valData.eps)+'，FCF/股 '+money(valData.fcf));
+   if(hasDcf)lines.push('简化DCF：估值 '+money(valData.value)+'/股，较现价 '+signedPct(valGap,1)+'，终值占比 '+pct(valData.residual/valData.value*100,1)+'，PE '+fmt(valData.pe,'×')+'，EPS '+money(valData.eps)+'，FCF/股 '+money(valData.fcf));
+   else if(valData)lines.push('估值指标：PE '+fmt(valData.pe,'×')+'，预期 PE '+fmt(valData.forward,'×')+'，EPS '+money(valData.eps)+'，FCF/股 '+money(valData.fcf)+'（FCF 非正，不适用永续 DCF）');
    if(peersData)lines.push('同业对比：'+peersData.rows.map(r=>r.symbol+'(PE='+fmt(r.pe,'×')+', 净利率='+pct(r.margin)+', ROE='+pct(r.roe)+')').join('；')+'；同业中位数 PE='+fmt(peersData.median.pe,'×')+'、净利率='+pct(peersData.median.margin));
    const srcLabels=[...document.querySelectorAll('#refs a')].map(a=>a.textContent);
    if(srcLabels.length)lines.push('数据来源标注：'+srcLabels.join(' | '));
@@ -1183,7 +1204,7 @@ const pageRenderers={
    });
    table(s2.sec,'近 90 天 Form 4 内部人交易记录（'+windowRange+'）',['日期','申报人','职务/身份','交易类型','变动股数','每股美元','原始申报'],rows,{sub:isSecForm4?'来源：SEC EDGAR 官方 XML 全量申报，点击「SEC 原文」核查':'来源：Finviz 近 90 日摘录（非全量，填 SEC 联系信息可切换官方全量）',initialLimit:12});
   }else{
-   const emptyTxt='在近 90 天统计窗口（'+windowRange+'，'+coverageLabel+'）内未检索到已成交 Form 4 买卖记录'+(insiders.excluded_old?'（已剔除 '+insiders.excluded_old+' 条超期旧记录）':'')+'。';
+   const emptyTxt='在近 90 天统计窗口（'+windowRange+'，'+coverageLabel+'）内未检索到已成交 Form 4 买卖记录'+(insiders.excluded_old?'（已剔除 '+insiders.excluded_old+' 条超期旧记录）':'')+'。注：中概股及部分海外 ADR 属外国私人发行人（Foreign Private Issuer），按 SEC 规则免于提交美股 Form 4，空表属正常现象。';
    const note=el('div',emptyTxt,'empty-note');
    if(!isSecForm4){
     note.append(' ');
@@ -1308,13 +1329,14 @@ const pageRenderers={
    return {name:ev.action,coord:[ev.date,d.strategy[idx]],itemStyle:{color:buy?'#0b7a5e':'#b54234',borderColor:'#fff',borderWidth:2}};
   }).filter(Boolean);
 
+  const btRangeSub='回测区间 '+d.dates[0]+' 至 '+d.dates.at(-1)+'（有效 '+activeDays+' 天，已扣前 '+d.slow+' 日均线预热 / 原始行情 '+d.samples+' 天）';
   const plots=el('div','','plots-grid');sec.append(plots);
   graph(plots,'净值曲线对比（起点 = 100）',d.dates,[['均线策略',d.strategy],['买入持有',d.benchmark]],{
-   sub:selectedFeeBps>0&&serverFeeApplied?'已扣除 '+fmt(selectedFeeBps/100,'%',2)+' 单边费率':'复权收盘价净值',
+   sub:btRangeSub+(selectedFeeBps>0&&serverFeeApplied?' · 已扣 '+fmt(selectedFeeBps/100,'%',2)+' 单边费率':''),
    refLine:{y:100,label:'起点 100',color:'#8fa5a0'},markers
   });
   graph(plots,'历史回撤对比（%）',d.dates,[['均线策略',d.draw],['买入持有',d.holdDraw]],{
-   unit:'%',sub:'相对前期最高净值的跌幅',refLine:{y:0,label:'0%',color:'#8fa5a0'},yMax:2
+   unit:'%',sub:'回测区间 '+d.dates[0]+' 至 '+d.dates.at(-1)+' · 相对前期最高净值跌幅',refLine:{y:0,label:'0%',color:'#8fa5a0'},yMax:2
   });
 
   const dGrid=el('div','','detail-grid');sec.append(dGrid);

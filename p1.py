@@ -158,6 +158,10 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError, FileNotFoundError) as e:
                 return self.reply({"error": str(e)}, 404)
         if self.path == "/status":
+            # Guard against cross-site browser probes; note this app is strictly bound to 127.0.0.1
+            fetch_site = (self.headers.get("Sec-Fetch-Site") or "").lower()
+            if fetch_site and fetch_site not in ("same-origin", "same-site", "none"):
+                return self.reply({"error": "禁止跨站访问"}, 403)
             cfg = load()
             return self.reply(
                 {
@@ -259,6 +263,8 @@ class Handler(BaseHTTPRequestHandler):
             msg = str(e)
             if "请先填写" in msg:
                 self.reply({"error": msg, "code": "missing_key"}, 400)
+            elif "HTTP 404" in msg or "未找到该股票代码" in msg:
+                self.reply({"error": msg, "code": "not_found"}, 404)
             elif any(
                 k in msg
                 for k in ("格式不正确", "请输入", "请选择", "未知", "必须", "须高于")

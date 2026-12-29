@@ -148,8 +148,16 @@ class Cache:
                     if r.status_code >= 500 and not attempt:
                         time.sleep(1.5)
                         continue
+                    if r.status_code == 404:
+                        raise Unavailable(
+                            "HTTP 404，未找到该股票代码或目标页面不存在（请核对代码是否正确）"
+                        )
+                    if r.status_code in (401, 403):
+                        raise Unavailable(
+                            f"HTTP {r.status_code}，请检查 API 密钥或访问权限"
+                        )
                     if r.status_code != 200:
-                        raise Unavailable(f"HTTP {r.status_code}，请检查授权或数据源")
+                        raise Unavailable(f"HTTP {r.status_code}，数据源暂不可用")
                     break
                 if key and cfg.credentials[key].encode() in r.content:
                     raise Unavailable("接口返回异常")

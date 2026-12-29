@@ -61,7 +61,24 @@ def analyze(cache, cfg, params):
         ]
         values = stats(symbol)
         historical = price(symbol, False)
-        result = valuation.dcf(values["fcf"], *inputs)
+        try:
+            result = valuation.dcf(values["fcf"], *inputs)
+            result["dcfAvailable"] = True
+        except Unavailable as exc:
+            # Negative or missing FCF is a valid business fact (e.g. high-CapEx companies),
+            # not a server failure: still return real valuation multiples without fabricating DCF.
+            if values.get("fcf") is None or values["fcf"] <= 0:
+                result = {
+                    "dcfAvailable": False,
+                    "dcfReason": str(exc),
+                    "value": None,
+                    "flows": [],
+                    "present": [],
+                    "residual": None,
+                }
+                warnings.append(str(exc))
+            else:
+                raise
         result.update(
             values,
             close=float(historical.iloc[-1]),

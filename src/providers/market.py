@@ -200,8 +200,21 @@ class Market:
     def financials(self):
         packet = self.stock("financials")
         soup = html(packet)
-        if "millions usd" not in soup.get_text(" ", strip=True).lower():
+        page_txt = soup.get_text(" ", strip=True)
+        m_unit = re.search(
+            r"in\s+(millions|thousands|billions)\s+([A-Z]{3})\b",
+            page_txt,
+            re.IGNORECASE,
+        )
+        if not m_unit:
             raise Unavailable("未确认报表币种和单位")
+        unit_en = m_unit.group(1).lower()
+        currency = m_unit.group(2).upper()
+        unit_zh = {"millions": "百万", "thousands": "千", "billions": "十亿"}[unit_en]
+        cur_zh = "美元" if currency == "USD" else f" {currency}"
+        rev_col = f"营收（{unit_zh}{cur_zh}）"
+        ni_col = f"净利（{unit_zh}{cur_zh}）"
+        eps_col = "EPS（美元）" if currency == "USD" else f"EPS（{currency}）"
         table = cells(soup.select_one("table"))
         rows = []
         for i, year in enumerate(table[0][1:], 1):
@@ -209,9 +222,9 @@ class Market:
                 continue
             row = {"财年": year}
             for key, name in [
-                ("Revenue", "营收（百万美元）"),
-                ("Net Income", "净利（百万美元）"),
-                ("Earnings Per Share", "EPS（美元）"),
+                ("Revenue", rev_col),
+                ("Net Income", ni_col),
+                ("Earnings Per Share", eps_col),
             ]:
                 v = next(
                     (
@@ -226,7 +239,17 @@ class Market:
                 row[name] = v if v not in ("-", "Pro") else None
             if any(list(row.values())[1:]):
                 rows.append(row)
-        return result(packet, rows)
+        warn = (
+            f"财报按 {currency}（{unit_zh}）披露，美股交易价按 USD 计价，跨币种对比需注意汇率。"
+            if currency != "USD"
+            else ""
+        )
+        return result(
+            packet,
+            rows,
+            warn,
+            extra_attrs={"currency": currency, "unit": unit_zh},
+        )
 
     def forecasts(self):
         packet = self.stock("forecast")

@@ -670,3 +670,42 @@ def test_news_translation_warning_preserves_stale_reason(tmp_path, monkeypatch):
     out = p1.query(cache, cfg, "NVDA", "news")
     assert out["stale"] is True
     assert "网络异常" in out["warning"] and "本地翻译暂不可用" in out["warning"]
+
+
+def test_adr_non_usd_financials_and_negative_fcf_valuation(tmp_path, monkeypatch):
+    cfg = load(tmp_path)
+    cny_html = """<html><p>Baidu Financials Overview Financials in millions CNY.</p>
+    <table>
+      <tr><th>Fiscal Year</th><th>TTM</th><th>FY 2025</th></tr>
+      <tr><td>Revenue</td><td>133,000</td><td>130,000</td></tr>
+      <tr><td>Net Income</td><td>10,500</td><td>9,800</td></tr>
+      <tr><td>Earnings Per Share</td><td>30.20</td><td>28.10</td></tr>
+    </table></html>"""
+    cache = Cache(tmp_path / "bidu.sqlite3", httpx.MockTransport(lambda req: httpx.Response(200, text=cny_html)))
+    df, _ = Market(cfg, cache, "BIDU").financials()
+    assert df.attrs["currency"] == "CNY" and df.attrs["unit"] == "百万"
+    assert "营收（百万 CNY）" in df.columns and df["营收（百万 CNY）"].iloc[0] == "133,000"
+    assert "汇率" in df.attrs["warning"]
+
+    # Valuation with negative FCF must succeed (not 503) and clearly report dcfAvailable=False
+    meta = SourceMeta("Stock Analysis", datetime(2026, 12, 29, tzinfo=UTC), "https://example.org", "test", False)
+    dates = pd.bdate_range("2026-10-01", periods=30).strftime("%Y-%m-%d").tolist()
+    monkeypatch.setattr(
+        "src.analysis.peers.statistics",
+        lambda m: ({"symbol": "BIDU", "pe": 18.48, "forward": 15.16, "ps": 1.06, "roe": 2.94, "margin": 7.04, "change": -51.2, "fcf": -6.85, "eps": 3.3}, meta),
+    )
+    monkeypatch.setattr(
+        "src.providers.market.Market.prices",
+        lambda self: (pd.DataFrame({"日期": dates, "收盘": [85.0] * 30, "复权收盘": [85.0] * 30}), meta),
+    )
+    res = analyze(cache, cfg, {"module": "valuation", "symbol": "BIDU"})
+    assert res["data"]["dcfAvailable"] is False
+    assert res["data"]["value"] is None
+    assert res["data"]["pe"] == 18.48 and res["data"]["fcf"] == -6.85
+
+
+def test_404_error_message_distinguishes_invalid_ticker(tmp_path):
+    cfg = load(tmp_path)
+    cache = Cache(tmp_path / "notfound.sqlite3", httpx.MockTransport(lambda req: httpx.Response(404)))
+    with pytest.raises(Unavailable, match="未找到该股票代码"):
+        cache.get(cfg, "Stock Analysis", "https://stockanalysis.com/stocks/zzzzzz/history/", 3600)
