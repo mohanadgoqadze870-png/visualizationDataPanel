@@ -235,8 +235,29 @@ class Market:
             )
         return merged, meta
 
+    def _is_etf(self):
+        try:
+            self.get(
+                "Stock Analysis",
+                f"https://stockanalysis.com/etf/{self.symbol.lower()}/",
+                86400,
+                valid=lambda r: "<title" in r.text.lower(),
+                note="公开页面（ETF），可能延迟，仅供研究",
+                timeout=6.0,
+            )
+            return True
+        except Unavailable:
+            return False
+
     def financials(self):
-        packet = self.stock("financials")
+        try:
+            packet = self.stock("financials")
+        except Unavailable as exc:
+            if "HTTP 404" in str(exc) and self._is_etf():
+                raise Unavailable(
+                    f"{self.symbol} 为 ETF 基金，无传统上市公司年度财报（可查看行情、回测与组合风险）"
+                ) from None
+            raise
         soup = html(packet)
         page_txt = soup.get_text(" ", strip=True)
         m_unit = re.search(
@@ -290,7 +311,14 @@ class Market:
         )
 
     def forecasts(self):
-        packet = self.stock("forecast")
+        try:
+            packet = self.stock("forecast")
+        except Unavailable as exc:
+            if "HTTP 404" in str(exc) and self._is_etf():
+                raise Unavailable(
+                    f"{self.symbol} 为 ETF 基金，无卖方分析师盈利预期（可查看行情、回测与组合风险）"
+                ) from None
+            raise
         rows = {}
         for t in html(packet).select("table"):
             grid = cells(t)
@@ -326,12 +354,13 @@ class Market:
         tag = html(packet).find("a", string="Peers")
         if not tag or "t=" not in tag["href"]:
             raise Unavailable("页面未提供同业列表")
+        norm_self = self.symbol.replace("-", ".")
         return result(
             packet,
             [
-                {"同业代码": v}
+                {"同业代码": v.replace("-", ".")}
                 for v in tag["href"].split("t=")[1].split(",")
-                if v != self.symbol
+                if v and v.replace("-", ".") != norm_self
             ],
         )
 
