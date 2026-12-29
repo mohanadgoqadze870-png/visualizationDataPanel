@@ -15,7 +15,10 @@ from src.storage.cache import Unavailable
 from src.storage.db import atomic_write_text
 from src.storage.watchlist import load_watchlist
 
-REPORT_NAME_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})_watchlist(?:_v(\d+))?\.md$")
+REPORT_NAME_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2})(?:_([A-Z0-9]+(?:-[A-Z0-9]+)*))?_watchlist(?:_v(\d+))?\.md$"
+)
+_COVERED_RE = re.compile(r"\*\*覆盖标的\*\*：([^　|\n]+)")
 US_EASTERN = ZoneInfo("America/New_York")
 DEFAULT_RETENTION_DAYS = 30
 DEFAULT_RETENTION_KEEP_MIN = 14
@@ -461,24 +464,67 @@ def _build_signals(items, macro_series, port_summary, trade_day: str):
     return signals
 
 
-def _cleanup_superseded_same_day(out_dir: Path, day: str) -> list[str]:
-    """Remove legacy _v2/_v3 duplicates for the same trading day once replaced by the latest edition."""
-    removed = []
-    for p in out_dir.glob(f"{day}_watchlist_v*.md"):
-        if REPORT_NAME_RE.fullmatch(p.name):
-            try:
-                p.unlink()
-                removed.append(p.name)
-            except OSError:
-                pass
-    return removed
+def _extract_report_symbols(path: Path) -> tuple[str, ...] | None:
+    """Read the sorted covered ticker tuple from a report's header line."""
+    try:
+        with path.open("r", encoding="utf8") as fp:
+            for _ in range(12):
+                line = fp.readline()
+                if not line:
+                    break
+                m = _COVERED_RE.search(line)
+                if m:
+                    syms = [s.strip().upper() for s in m.group(1).split("·") if s.strip()]
+                    return tuple(sorted(set(syms))) if syms else None
+    except OSError:
+        return None
+    return None
 
 
-def _report_sort_key(name: str):
-    m = REPORT_NAME_RE.fullmatch(name)
+def _tickers_slug(tickers: list[str]) -> str:
+    parts = [re.sub(r"[^A-Z0-9]", "", t.upper()) for t in tickers]
+    parts = [p for p in parts if p]
+    if not parts:
+        return "CUSTOM"
+    head = "-".join(parts[:3])
+    if len(parts) > 3:
+        head = f"{head}-PLUS{len(parts) - 3}"
+    return head[:36].rstrip("-") or "CUSTOM"
+
+
+def _resolve_report_path(out_dir: Path, day: str, tickers: list[str]) -> Path:
+    """Keep 1 latest report per (trade_day, stock_set): update same stocks in place, keep different stock baskets separate."""
+    target_key = tuple(sorted({t.upper() for t in tickers}))
+    existing = sorted(
+        p for p in out_dir.glob(f"{day}_*watchlist*.md") if REPORT_NAME_RE.fullmatch(p.name)
+    )
+    for p in existing:
+        if _extract_report_symbols(p) == target_key:
+            return p
+    base = out_dir / f"{day}_watchlist.md"
+    if not base.exists():
+        return base
+    slug = _tickers_slug(tickers)
+    cand = out_dir / f"{day}_{slug}_watchlist.md"
+    if not cand.exists():
+        return cand
+    ver = 2
+    while True:
+        alt = out_dir / f"{day}_{slug}_watchlist_v{ver}.md"
+        if not alt.exists():
+            return alt
+        ver += 1
+
+
+def _report_sort_key(path: Path):
+    m = REPORT_NAME_RE.fullmatch(path.name)
     if not m:
-        return ("", 0)
-    return (m.group(1), int(m.group(2)) if m.group(2) else 1)
+        return ("", 0.0, 0)
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        mtime = 0.0
+    return (m.group(1), mtime, int(m.group(3)) if m.group(3) else 1)
 
 
 def prune_old_reports(
@@ -503,7 +549,7 @@ def prune_old_reports(
     files = [
         p for p in folder.glob("*_watchlist*.md") if REPORT_NAME_RE.fullmatch(p.name)
     ]
-    files.sort(key=lambda p: _report_sort_key(p.name), reverse=True)
+    files.sort(key=_report_sort_key, reverse=True)
     ref_day = as_of or datetime.now(UTC).date()
     cutoff = ref_day - timedelta(days=keep_days)
     deleted = []
@@ -937,9 +983,8 @@ def generate_watchlist_report(
 
     out_dir = cfg.root / "reports"
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / f"{trade_day}_watchlist.md"
+    out_path = _resolve_report_path(out_dir, trade_day, tickers)
     atomic_write_text(out_path, full_markdown)
-    _cleanup_superseded_same_day(out_dir, trade_day)
     prune_old_reports(cfg.root, as_of=ref_day)
 
     failed_symbols = [it["symbol"] for it in items if it.get("price_failed")]
@@ -964,7 +1009,7 @@ def list_reports(root=None):
     files = [
         p for p in folder.glob("*_watchlist*.md") if REPORT_NAME_RE.fullmatch(p.name)
     ]
-    files.sort(key=lambda p: _report_sort_key(p.name), reverse=True)
+    files.sort(key=_report_sort_key, reverse=True)
     out = []
     for p in files:
         stat = p.stat()
